@@ -43,7 +43,7 @@
  *                 moves on a fraction of a pixel. The picture is always
  *                 drawn at PresentScale (4) times the NES size.
  *
- *   Period length [Game] PeriodMinutes (5, 10, 15 or 20 = the game's; also
+ *   Period length [Game] PeriodMinutes (5 = default, 10, 15 or 20 = the game's; also
  *                 --period N): the clock is BCD digits in RAM $C0 $C1 : $C2
  *                 $C3 (minutes tens, ones : seconds tens, ones), one game
  *                 second every 8 frames ($C6AD, decrement of $63 from 7), so
@@ -88,7 +88,7 @@ static int  s_order_saved = 1, s_order = 1;
 static int  s_rate_saved, s_present_rate;
 static int  s_scale_saved = 4, s_scale = 4;
 static int  s_margin_saved = BOS_SMOOTH_MARGIN, s_margin = BOS_SMOOTH_MARGIN;
-static int  s_period_saved = 20, s_period = 20;   /* period length, game minutes: 5/10/15/20 */
+static int  s_period_saved = 5, s_period = 5;     /* period length, game minutes: 5 (default) /10/15/20 (the game's) */
 static int period_ok(int v) { return v == 5 || v == 10 || v == 15 || v == 20; }
 
 /* ---- per-frame state ---- */
@@ -899,7 +899,7 @@ static const uint32_t *present(void *ctx, int *width, int *height)
  * printed and the first few dumped as PNGs (layer_check_*.png). */
 #include "cyc_png.h"
 enum { LY_MX = 128, LY_PF_W = NES_W + 2 * LY_MX, LY_PF_WMAX = NES_W + 2 * (128 + 104), LY_PF_HMAX = NES_H + 2 * (BOS_SMOOTH_MARGIN_MAX + 1),
-       LY_MAXG = 24, LY_SPR_W = NES_W + 16, LY_SPR_H = NES_H + 16,
+       LY_MAXG = 48, LY_SPR_W = NES_W + 16, LY_SPR_H = NES_H + 16,
        LY_MASK_O = 32, LY_MASK_W = NES_W + 2 * LY_MASK_O, LY_MASK_H = NES_H + 2 * LY_MASK_O,
        LY_SLOT_HUD = 0, LY_SLOT_PF, LY_SLOT_HUD_OP, LY_SLOT_PF_OP, LY_SLOT_SPR };
 typedef struct {
@@ -1004,7 +1004,8 @@ static void ly_put(void *u, int x, int y, uint32_t colour)
 enum { WIDE_MAX = 128, OB_N = 16, RINK_W = 1024, RINK_H = 480, RINK_MIRROR = 831, RINK_END = 824 };
 typedef struct {
     uint8_t id, sy, sx, flags, act, dir, anim;
-    bool pos;                    /* n = 1..13: rink position known */
+    bool pos;                    /* rink position known (n = 0, 1..13, 14, 15) */
+    bool active;                 /* n = 0, the puck: in play ($91), so drawn off screen too */
     int X, Y;
 } BosObj;
 static int      s_wide_saved = 0, s_wide = 0;
@@ -1012,7 +1013,15 @@ static BosObj   s_ob_now[OB_N], s_ob_draw[OB_N];
 static bool     s_ob_have_now, s_ob_have_draw;
 static int      s_cam_now, s_cam_draw, s_camy_now, s_camy_draw, s_mode_now, s_mode_draw;
 static bool     s_ly_wide_on;
-static int      s_ly_leftover;                    /* test: OAM sprites not claimed by an object (not the clock) */                     /* the layers were built with the wide rink */
+static int      s_ly_leftover;                    /* test: OAM sprites not claimed by an object (not the clock) */
+/* BOS_FLICKER_LOG=FILE: what each frame drew, compared with the frame before:
+ * objects that vanish or come back, objects whose drawn position does not
+ * continue from the previous frame, the wide rink switching on or off, and
+ * frames that fell back to the CPU picture. */
+typedef struct { bool drawn, wide, fallback; float x0, x1, y0, y1; uint8_t id; int src; } FlRec;
+static FlRec    s_fk_now[OB_N + 1], s_fk_prev[OB_N + 1];   /* [OB_N]: the frame itself */
+static int      s_fk_gone[OB_N];
+static FILE    *s_fk_log;                     /* the layers were built with the wide rink */
 static bool     s_rink_loaded;
 static long     s_rink_new;                       /* columns learned since the last save */
 static uint8_t  s_ob_last_id[OB_N];
@@ -1124,11 +1133,22 @@ static void wide_frame(void)
     for (int n = 0; n < OB_N; ++n) {
         BosObj *b = &s_ob_now[n];
         b->id = r[0x300 + n]; b->sy = r[0x312 + n]; b->sx = r[0x324 + n]; b->flags = r[0x336 + n];
-        b->pos = n >= 1 && n <= 13;
-        if (b->pos) {
+        b->pos = true;
+        b->active = false;
+        if (n >= 1 && n <= 13) {
             b->X = r[0x3A7 + n] | r[0x3B4 + n] << 8;
             b->Y = r[0x3CE + n];
             b->act = r[0x49E + n]; b->dir = r[0x38D + n]; b->anim = r[0x41C + n];
+        } else if (n == 0) {
+            /* the puck: bank 7 $E71B, X $97:$96, Y $99, in play while $91 != 0 */
+            b->X = r[0x96] | r[0x97] << 8;
+            b->Y = r[0x99];
+            b->active = r[0x91] != 0;
+        } else {
+            /* n = 14, 15 (tile $04): bank 0 $954B, X $059A:$0598 + k, Y $059E + k */
+            int k = n - 14;
+            b->X = r[0x598 + k] | r[0x59A + k] << 8;
+            b->Y = r[0x59E + k];
         }
     }
     s_ob_have_now = true;
@@ -1285,9 +1305,13 @@ static bool ob_place(int n, uint8_t *id, uint8_t *flags, int *sx, int *sy)
     if (b->pos) {
         *sx = b->X - s_cam_draw;
         *sy = (b->Y - s_camy_draw) & 0xFF;
-        if (!i) {
-            i = n <= 10 ? ob_pose(b) : s_ob_last_id[n];
-            if (n <= 10) f = (uint8_t)((f & ~3) | ((n - 1) & 1));   /* team colours off screen */
+        if (!i) {                                   /* off the NES screen */
+            if (n >= 1 && n <= 10) {
+                i = ob_pose(b);
+                f = (uint8_t)((f & ~3) | ((n - 1) & 1));            /* team colours off screen */
+            } else if (n >= 11 && n <= 13) i = s_ob_last_id[n];     /* goalies: their last pose */
+            else if (n == 0 && b->active) i = s_ob_last_id[0];      /* the puck in play */
+            else return false;
         }
     } else {
         if (!i) return false;
@@ -1392,6 +1416,8 @@ static bool ly_build(void)
     static ObPiece pcs[OB_N][64];
     static int npcs[OB_N];
     memset(npcs, 0, sizeof(npcs));
+    memset(s_fk_now, 0, sizeof(s_fk_now));
+    s_fk_now[OB_N].wide = wobj;
     if (wobj) {
         bool tall = s_snap_tall[120];
         for (int ob = 0; ob < OB_N; ++ob) {
@@ -1401,6 +1427,13 @@ static bool ly_build(void)
             if (!ob_place(ob, &id, &fl, &sx, &sy)) continue;
             int k = ob_pieces(id, fl, sy, sx, false, pcs[ob], 64);
             if (!k) continue;
+            {
+                const BosObj *b = &s_ob_draw[ob];
+                float bx = b->pos ? (float)b->X : (float)(sx + s_cam_draw), by = b->pos ? (float)b->Y : (float)(sy + s_camy_draw);
+                s_fk_now[ob] = (FlRec){ b->pos, true, false,
+                                        bx + s_ob_gs[ob][0], bx + s_ob_ge[ob][0], by + s_ob_gs[ob][1], by + s_ob_ge[ob][1],
+                                        id, b->id ? 1 : (ob >= 1 && ob <= 10) ? 2 : 3 };
+            }
             int x0 = 1 << 30, y0 = 1 << 30, x1 = -(1 << 30), y1 = -(1 << 30);
             for (int i = 0; i < k; ++i) {
                 int py = pcs[ob][i].y + 1;
@@ -1657,6 +1690,44 @@ static void ly_shot(void)
     cyc_write_png(path, img, w, h);
 }
 
+static void fl_frame(bool fallback)
+{
+    if (!s_fk_log) return;
+    static bool have;
+    static const char *const SRC[] = { "-", "game", "recomputed", "last seen" };
+    FlRec *F = &s_fk_now[OB_N], *P = &s_fk_prev[OB_N];
+    F->fallback = fallback;
+    if (have) {
+        if (F->wide != P->wide)
+            fprintf(s_fk_log, "%ld wide rink %s (mode %d, playfield %d-%d, camera %d/%d)\n", s_frame,
+                    F->wide ? "ON" : "OFF", s_mode_draw, s_top, s_bot, s_cam_draw, s_camy_draw);
+        if (F->fallback)
+            fprintf(s_fk_log, "%ld FELL BACK to the CPU picture (%d sprite groups, mode %d)\n", s_frame, s_ly_ng, s_mode_draw);
+        for (int n = 0; n < OB_N && F->wide && P->wide; ++n) {
+            FlRec *a = &s_fk_prev[n], *b = &s_fk_now[n];
+            const BosObj *o = &s_ob_draw[n];
+            bool inview = o->pos && o->X - s_cam_draw > -s_wide - 16 && o->X - s_cam_draw < NES_W + s_wide + 16;
+            if (a->drawn && !b->drawn && inview)
+                fprintf(s_fk_log, "%ld object %d VANISHED in view (x %d, game id %d, action %d)\n", s_frame, n,
+                        o->X - s_cam_draw, o->id, o->act);
+            if (!b->drawn) { if (s_fk_gone[n] < 1000) s_fk_gone[n]++; continue; }
+            if (!a->drawn && s_fk_gone[n] > 0 && s_fk_gone[n] <= 30)
+                fprintf(s_fk_log, "%ld object %d back after %d frame(s)\n", s_frame, n, s_fk_gone[n]);
+            s_fk_gone[n] = 0;
+            if (!a->drawn) continue;
+            float jx = b->x0 - a->x1, jy = b->y0 - a->y1;
+            if (fabsf(jx) > 1.5f || fabsf(jy) > 1.5f)
+                fprintf(s_fk_log, "%ld object %d JUMPED %+.1f,%+.1f px (pose %s %d -> %s %d)\n", s_frame, n, jx, jy,
+                        SRC[a->src], a->id, SRC[b->src], b->id);
+            else if (a->src != b->src && a->id != b->id)
+                fprintf(s_fk_log, "%ld object %d pose %s %d -> %s %d\n", s_frame, n, SRC[a->src], a->id, SRC[b->src], b->id);
+        }
+        fflush(s_fk_log);
+    }
+    memcpy(s_fk_prev, s_fk_now, sizeof(s_fk_prev));
+    have = true;
+}
+
 static const uint32_t *present(void *ctx, int *width, int *height);
 static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int *height)
 {
@@ -1666,7 +1737,8 @@ static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int 
         if (!live || w != NES_W || h != NES_H) return 0;
         prepare(live);
     }
-    if (s_ly_built != s_prepared || s_ly_built_margin != s_margin) {
+    bool fresh = s_ly_built != s_prepared || s_ly_built_margin != s_margin;
+    if (fresh) {
         ly_build();
         s_ly_built = s_prepared;
         s_ly_built_margin = s_margin;
@@ -1675,6 +1747,7 @@ static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int 
     }
     int n = 0;
     if (s_ly_ok) n = ly_layers(layers, max, s_scale, width, height);
+    if (fresh) fl_frame(n <= 0);
     if (n > 0) return n;
     /* Not built (no sprite layers, sprite limit on, too many groups): the CPU picture as one layer. */
     int w = 0, h = 0;
@@ -1845,6 +1918,11 @@ static void frame_end(void *ctx)
         if (ram) fwrite(ram, 1, 2048, s_ram_log);
     }
     if (s_present_rate > 60) ly_shot();
+    if (s_fk_log && s_present_rate > 60) {         /* headless: build the layers every frame to check them */
+        CycLayer L[CYC_MAX_LAYERS];
+        int w, h;
+        present_layers(NULL, L, CYC_MAX_LAYERS, &w, &h);
+    }
     if (s_oam_log) {
         const uint8_t *oam = cyc_render_oam();
         fprintf(s_oam_log, "%ld", f);
@@ -1866,6 +1944,7 @@ static void frame_end(void *ctx)
 static const CycHostOption s_options[] = {
     { "--scroll-log",      true, "FILE: log the playfield scroll and sprite counts every frame" },
     { "--oam-log",         true, "FILE: the frame's 64 sprite entries (Y tile attr X, hex) every frame" },
+    { "--flicker-log",     true, "FILE: wide view check: objects vanishing/jumping, wide rink on/off, CPU fallbacks" },
     { "--ram-log",         true, "FILE: the 2 KB of CPU RAM at every frame's end (binary, 2048 bytes a frame)" },
     { "--scroll-line",     true, "N: playfield line the scroll is sampled on (default 120)" },
     { "--overscan",        true, "T,B,L,R: crop this many pixels for this run" },
@@ -1900,6 +1979,13 @@ static bool option(void *ctx, const char *name, const char *value)
         return true;
     }
     (void)ctx;
+    if (!strcmp(name, "--flicker-log")) {
+        if (s_fk_log) fclose(s_fk_log);
+        s_fk_log = fopen(value, "w");
+        if (!s_fk_log) { perror(value); return false; }
+        fprintf(s_fk_log, "# frame  event   (objects 1-10 skaters, 11-12 goalies, 13 puck, 0/14/15 others)\n");
+        return true;
+    }
     if (!strcmp(name, "--ram-log")) {
         if (s_ram_log) fclose(s_ram_log);
         s_ram_log = fopen(value, "wb");

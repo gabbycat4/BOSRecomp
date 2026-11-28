@@ -214,3 +214,21 @@ outside 0..255; learn lines 8..231 only; cache tag BOSRINK2 (old caches ignored)
 Full clean rink from a headless match -> rink_seed.bin (git-ignored, ROM-derived art) for
 ~/.local/share/BOSRecomp/rink.bin. Later for releases: decode the rink from the ROM's
 column stream instead of learning it.
+
+Period length default is now 5:00 (was 20); the user's config.ini set to 5. Menu Game ->
+Period length still offers 10/15/20.
+Flicker hunt: new --flicker-log FILE (also headless: builds the layers every frame) logs
+objects vanishing in view / coming back, drawn position not continuing (JUMPED), pose
+source changes, the wide rink switching, CPU fallbacks. Headless route: 3 "FELL BACK to
+the CPU picture (24 sprite groups)" per match = the user's occasional flicker (the whole
+picture went narrow for a frame). Fix: engine CYC_MAX_LAYERS 32 -> 64 (shared nesrecomp,
+full rebuild), LY_MAXG 24 -> 48. After: 0 fallbacks, 0 jumps, 0 vanishings; ~44 one-step
+pose differences when players cross the old screen edge (recomputed vs the game's pose).
+
+Blurry puck in wide view: the puck is object n = 0 (sprite id 2, tile $02), NOT in the
+13-object table, so it was drawn from its screen position without glide (60 Hz hops).
+Its own variables (bank 7 $E71B): X $97:$96, Y $99, in play while $91 != 0. Objects 14/15
+(tile $04, bank 0 $954B): X $059A:$0598 + k, Y $059E + k. All three now have rink
+positions (glide, and the puck is drawn off screen while in play, with its last id).
+Flicker log after: no JUMPED lines for 0/14/15; their VANISHED lines are the game
+clearing them (game id 0).
