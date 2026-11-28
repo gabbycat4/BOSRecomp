@@ -327,13 +327,33 @@ static void sprite_order(void)
  *              the current frame (drawn up to 1/60 s behind the game).
  *   2 Low lag: they continue the current movement (never behind; can be a
  *              fraction of a pixel off for one picture when a player turns). */
-enum { GL_REACH = 10, GL_AGREE = 70 };
+/* GL_AGREE: the commonest movement must have at least this share of the matched
+ * pieces, and at least 2 of them (or be the only one). It was 70: one piece matched
+ * to a team-mate's identical tile (2 of 3 = 66%) threw the whole player out, 13% of
+ * player-frames (glidesim); 50 with 2 pieces: 3.8%. */
+enum { GL_REACH = 10, GL_AGREE = 50 };
 enum { GLIDE_OFF, GLIDE_SMOOTH, GLIDE_LOWLAG, GLIDE_MODES };
 typedef struct { uint8_t y, tile, attr, x; } GlSprite;
 static GlSprite s_gl_prev[64];
 static int      s_gl_prev_n, s_gliding;
 static int8_t   s_gdx[64], s_gdy[64];    /* per slot: the player's movement this frame, px */
 static bool     s_gl_ok[64];
+/* Even glide (Smooth): the game moves players unevenly (measured on oam.log:
+ * 0,1,0,1 and 2,3,3,2 px a frame are the commonest patterns; the speed
+ * changes from one frame to the next 68% of the time while moving), so a
+ * glide that spreads each frame's own step lurches 60 times a second against
+ * the smooth camera. Instead each player moves at his average speed over the
+ * last GL_AVG_N steps, eased (GL_EASE), and stays within GL_LAG px behind the
+ * game's position, never ahead. Offline (tools/glidesim on oam.log): speed
+ * changes 68% -> 9% of frames, lag <= 2 px. A player's state follows his
+ * matched pieces from frame to frame. Drawn offset from the game's position
+ * at phase p: s_gs + (s_ge - s_gs) * p (Low lag: 0 .. the frame's step). */
+enum { GL_AVG_N = 4 };
+#define GL_LAG  2.0
+#define GL_EASE 0.5
+typedef struct { float v[2], o[2]; int8_t h[2][GL_AVG_N]; uint8_t n; } GlState;
+static GlState  s_gl_prev_st[64];         /* parallel to s_gl_prev */
+static float    s_gsx[64], s_gex[64], s_gsy[64], s_gey[64];   /* per slot: offset at phase 0 and 1 */
 static int      s_glide_saved = GLIDE_SMOOTH, s_glide = GLIDE_SMOOTH;
 
 static int gl_find(int *parent, int i) { while (parent[i] != i) i = parent[i] = parent[parent[i]]; return i; }
@@ -344,24 +364,34 @@ static void glide_frame(bool on, int dx, int dy)
     memset(s_gdx, 0, sizeof(s_gdx));
     memset(s_gdy, 0, sizeof(s_gdy));
     memset(s_gl_ok, 0, sizeof(s_gl_ok));
+    memset(s_gsx, 0, sizeof(s_gsx)); memset(s_gex, 0, sizeof(s_gex));
+    memset(s_gsy, 0, sizeof(s_gsy)); memset(s_gey, 0, sizeof(s_gey));
+    GlState st_new[64];
+    memset(st_new, 0, sizeof(st_new));
     s_gliding = 0;
     int vis[64], nv = 0;
     for (int slot = 0; slot < 64; ++slot) if (oam[slot * 4] < 0xEF) vis[nv++] = slot;
 
     if (on) {
-        int mx[64], my[64];
+        int mx[64], my[64], mj[64], nj[64], nd[64];
         bool has[64];
         for (int i = 0; i < nv; ++i) {
             const uint8_t *o = oam + vis[i] * 4;
             int bd = 1 << 30;
             has[i] = false;
+            nj[i] = -1;
+            nd[i] = 1 << 30;
             for (int j = 0; j < s_gl_prev_n; ++j) {
                 const GlSprite *p = &s_gl_prev[j];
-                if (p->tile != o[1] || ((p->attr ^ o[2]) & 0xC0)) continue;   /* palette may flash */
                 int ex = o[3] - p->x + dx, ey = o[0] - p->y + dy;
+                if (abs(ex) <= GL_REACH && abs(ey) <= GL_REACH && abs(ex) + abs(ey) < nd[i]) {
+                    nd[i] = abs(ex) + abs(ey);                   /* nearest piece, any tile */
+                    nj[i] = j;
+                }
+                if (p->tile != o[1] || ((p->attr ^ o[2]) & 0xC0)) continue;   /* palette may flash */
                 if (abs(ex) > GL_REACH || abs(ey) > GL_REACH) continue;
                 int d = abs(ex) + abs(ey);
-                if (d < bd) { bd = d; mx[i] = ex; my[i] = ey; has[i] = true; }
+                if (d < bd) { bd = d; mx[i] = ex; my[i] = ey; mj[i] = j; has[i] = true; }
             }
         }
         /* Players: touching sprites. */
@@ -382,19 +412,64 @@ static void glide_frame(bool on, int dx, int dy)
                     if (gl_find(parent, j) == r && has[j] && mx[j] == mx[i] && my[j] == my[i]) ++n;
                 if (n > topn) { topn = n; top = i; }
             }
-            if (!m || topn * 100 < m * GL_AGREE) continue;
+            bool sure = m && topn * 100 >= m * GL_AGREE && (topn >= 2 || m == 1);
+            /* the player's even glide, carried on from his matched piece; when his
+             * pieces can't tell this frame (a pose change), from his nearest piece,
+             * at his recent speed, rather than snapping back and starting again */
+            GlState st;
+            int step[2];
+            if (sure) {
+                st = s_gl_prev_st[mj[top]];
+                step[0] = mx[top];
+                step[1] = my[top];
+            } else {
+                int nb = -1, nbd = 1 << 30;
+                for (int i = 0; i < nv; ++i)
+                    if (gl_find(parent, i) == r && nj[i] >= 0 && nd[i] < nbd) { nbd = nd[i]; nb = nj[i]; }
+                if (nb < 0 || !s_gl_prev_st[nb].n) continue;
+                st = s_gl_prev_st[nb];
+                step[0] = (int)lround(st.v[0]);
+                step[1] = (int)lround(st.v[1]);
+                top = -1;
+            }
+            float gs[2], ge[2];
+            for (int a = 0; a < 2; ++a) {
+                for (int q = GL_AVG_N - 1; q > 0; --q) st.h[a][q] = st.h[a][q - 1];
+                st.h[a][0] = (int8_t)step[a];
+            }
+            if (st.n < GL_AVG_N) st.n++;
+            for (int a = 0; a < 2; ++a) {
+                double avg = 0;
+                for (int q = 0; q < st.n; ++q) avg += st.h[a][q];
+                avg /= st.n;
+                double s0 = st.o[a] - step[a];                 /* where he is shown now, from the game's position */
+                double v = st.v[a] + GL_EASE * (avg - st.v[a]);
+                double e = s0 + v;
+                double lo = avg >= 0 ? -GL_LAG : 0, hi = avg >= 0 ? 0 : GL_LAG;
+                if (e < lo) e = lo;
+                if (e > hi) e = hi;
+                st.v[a] = (float)(e - s0);
+                st.o[a] = (float)e;
+                gs[a] = (float)s0;
+                ge[a] = (float)e;
+                if (s_glide != GLIDE_SMOOTH) { gs[a] = 0; ge[a] = (float)step[a]; }
+            }
             for (int i = 0; i < nv; ++i) {
                 if (gl_find(parent, i) != r) continue;
-                s_gdx[vis[i]] = (int8_t)mx[top];
-                s_gdy[vis[i]] = (int8_t)my[top];
+                s_gdx[vis[i]] = (int8_t)step[0];
+                s_gdy[vis[i]] = (int8_t)step[1];
                 s_gl_ok[vis[i]] = true;
-                s_gliding += mx[top] || my[top];
+                s_gsx[vis[i]] = gs[0]; s_gex[vis[i]] = ge[0];
+                s_gsy[vis[i]] = gs[1]; s_gey[vis[i]] = ge[1];
+                st_new[i] = st;
+                s_gliding += step[0] || step[1];
             }
         }
     }
     s_gl_prev_n = 0;
     for (int i = 0; i < nv; ++i) {
         const uint8_t *o = oam + vis[i] * 4;
+        s_gl_prev_st[s_gl_prev_n] = st_new[i];
         s_gl_prev[s_gl_prev_n++] = (GlSprite){ o[0], o[1], o[2], o[3] };
     }
 }
@@ -666,9 +741,8 @@ static void glide_draw(uint32_t *out, const uint8_t *op, int ow, int oh, int k, 
         int rows = tall ? 16 : 8;
         double gx = 0, gy = 0;
         if (move && s_gl_ok[slot]) {
-            double t = s_glide == GLIDE_SMOOTH ? -(1.0 - s_phase) : s_phase;
-            gx = s_gdx[slot] * t;
-            gy = s_gdy[slot] * t;
+            gx = s_gsx[slot] + (s_gex[slot] - s_gsx[slot]) * s_phase;
+            gy = s_gsy[slot] + (s_gey[slot] - s_gsy[slot]) * s_phase;
         }
         int x0 = o[3] * k + (int)lround((fx + gx) * k) - c.left * k;
         int y0 = ytop * k + (int)lround((fy + gy) * k) - c.top * k;
@@ -778,6 +852,369 @@ static const uint32_t *present(void *ctx, int *width, int *height)
     *width = ow;
     *height = oh;
     return s_big;
+}
+
+/* ---- GPU layers (cyc_host_extras.h present_layers) ----
+ * ../BOS_GPU_layers_plan.txt step 2. Once a machine frame the CPU builds the
+ * picture's pieces at NES size; for every picture (the frame's own and the
+ * in-between ones) only their positions change, and the graphics card draws
+ * them at fractional positions. Back to front, as the NES draws them:
+ *   HUD     the rows outside the rink, fixed (s_bg as the frame drew it)
+ *   PF      the rink, with LY_MX columns either side from the map memory
+ *           (s_world) and a few rows above/below, moved by the eased camera
+ *   S*      behind-the-background sprites, one layer per group that moves
+ *           together (same glide), moved by the camera and the glide
+ *   HUD/PF  again, only their opaque pixels (when any sprite is behind)
+ *   S*      front sprites, same groups
+ * "First to cover decides" (glide_draw) holds at the frame's own picture:
+ * where an earlier sprite took a pixel, a later sprite in a layer drawn ABOVE
+ * the earlier one's leaves that pixel out; one drawn below keeps it (no holes
+ * when two players glide apart).
+ * BOS_LAYER_CHECK=1: once a second the layers are composed on the CPU at
+ * scale 1 and compared with present()'s own picture; differences are
+ * printed and the first few dumped as PNGs (layer_check_*.png). */
+#include "cyc_png.h"
+enum { LY_MX = 128, LY_PF_W = NES_W + 2 * LY_MX, LY_PF_HMAX = NES_H + 2 * (BOS_SMOOTH_MARGIN_MAX + 1),
+       LY_MAXG = 24, LY_SPR_W = NES_W + 16, LY_SPR_H = NES_H + 16,
+       LY_MASK_O = 32, LY_MASK_W = NES_W + 2 * LY_MASK_O, LY_MASK_H = NES_H + 2 * LY_MASK_O,
+       LY_SLOT_HUD = 0, LY_SLOT_PF, LY_SLOT_HUD_OP, LY_SLOT_PF_OP, LY_SLOT_SPR };
+typedef struct {
+    bool behind, move;
+    float gsx, gex, gsy, gey;  /* glide offset at phase 0 and 1, px (0 if not gliding) */
+    int first;                 /* its first index in s_slots (lower = nearer the top) */
+    int x0, y0, x1, y1;        /* bounding box, native px */
+    int order;                 /* draw position among the sprite layers, 0 = bottom */
+} LyGroup;
+static uint32_t s_ly_hud[NES_W * NES_H], s_ly_hud_op[NES_W * NES_H];
+static uint32_t s_ly_pf[LY_PF_W * LY_PF_HMAX], s_ly_pf_op[LY_PF_W * LY_PF_HMAX];
+static uint32_t s_ly_spr[LY_MAXG][LY_SPR_W * LY_SPR_H];
+static int8_t   s_ly_own[LY_MASK_W * LY_MASK_H];
+static LyGroup  s_ly_g[LY_MAXG];
+static int      s_ly_ng, s_ly_draw[LY_MAXG];      /* group indices, bottom first */
+static int      s_ly_pf_h, s_ly_pf_m, s_ly_nbehind;
+static bool     s_ly_ok;                           /* built and usable this frame */
+static long     s_ly_built = -2;
+static int      s_ly_built_margin = -1;
+static uint64_t s_ly_ver;
+
+static bool ly_glide(void) { return s_glide != GLIDE_OFF && s_present_rate > 60 && s_have_layers; }
+
+/* Every opaque pixel of the slot's sprite, at native position (x0+c, y0+r). */
+typedef void (*LyPixel)(void *u, int x, int y, uint32_t colour);
+static bool ly_sprite(int slot, int *x0, int *y0, int *rows, bool *behind)
+{
+    const uint8_t *o = s_snap_oam + slot * 4;
+    int ytop = o[0] + 1;
+    if (ytop >= NES_H) return false;
+    int ln = clampi(ytop, 0, NES_H - 1);
+    if (!(s_snap_mask[ln] & 0x10)) return false;
+    *x0 = o[3];
+    *y0 = ytop;
+    *rows = s_snap_tall[ln] ? 16 : 8;
+    *behind = (o[2] & 0x20) != 0;
+    return true;
+}
+
+static void ly_sprite_pixels(int slot, LyPixel fn, void *u)
+{
+    const uint8_t *o = s_snap_oam + slot * 4;
+    int ytop = o[0] + 1, ln = clampi(ytop, 0, NES_H - 1);
+    bool tall = s_snap_tall[ln];
+    uint16_t table = s_snap_table[ln];
+    int rows = tall ? 16 : 8;
+    unsigned attr = o[2];
+    for (int r = 0; r < rows; ++r) {
+        int row = (attr & 0x80) ? rows - 1 - r : r;
+        uint16_t pattern = sprite_pattern(o, tall, table, row);
+        uint8_t lo = s_snap_chr[(pattern + (row & 7)) & 0x1FFF];
+        uint8_t hi = s_snap_chr[(pattern + (row & 7) + 8) & 0x1FFF];
+        if (!(lo | hi)) continue;
+        for (int cc = 0; cc < 8; ++cc) {
+            int bit = (attr & 0x40) ? cc : 7 - cc;
+            int v = ((lo >> bit) & 1) | (((hi >> bit) & 1) << 1);
+            if (v) fn(u, o[3] + cc, ytop + r, sprite_colour(slot, attr, v) | 0xFF000000u);
+        }
+    }
+}
+
+typedef struct { int g, mdx, mdy; } LyDraw;
+static void ly_put(void *u, int x, int y, uint32_t colour)
+{
+    const LyDraw *d = (const LyDraw *)u;
+    const LyGroup *g = &s_ly_g[d->g];
+    uint32_t *dst = &s_ly_spr[d->g][(y - g->y0) * LY_SPR_W + (x - g->x0)];
+    int mx = x + d->mdx + LY_MASK_O, my = y + d->mdy + LY_MASK_O;
+    if (mx < 0 || my < 0 || mx >= LY_MASK_W || my >= LY_MASK_H) {   /* off the mask: within its group only */
+        if (!*dst) *dst = colour;
+        return;
+    }
+    int8_t *own = &s_ly_own[my * LY_MASK_W + mx];
+    if (*own < 0) { *own = (int8_t)d->g; *dst = colour; return; }
+    if (*own == d->g) return;                                  /* an earlier piece of the same group */
+    if (g->order > s_ly_g[*own].order) return;                 /* would cover the earlier sprite */
+    if (!*dst) *dst = colour;                                  /* under it: kept for gliding apart */
+}
+
+static bool ly_build(void)
+{
+    s_ly_ok = false;
+    if (!s_have_layers || !s_unlimit) return false;
+    s_ly_ver++;
+    /* HUD: the frame's own background, and its opaque pixels. */
+    for (int i = 0; i < NES_W * NES_H; ++i) {
+        uint32_t c = s_bg[i] | 0xFF000000u;
+        s_ly_hud[i] = c;
+        s_ly_hud_op[i] = s_snap_bgop[i] ? c : 0;
+    }
+    /* The rink: native columns -LY_MX .. NES_W + LY_MX, rows s_top - m .. s_bot + m
+     * (edge rows repeated, as present() clamps them). */
+    s_ly_pf_h = 0;
+    if (s_smooth && s_top >= 0) {
+        int m = s_margin + 1;
+        s_ly_pf_m = m;
+        s_ly_pf_h = s_bot - s_top + 2 * m;
+        for (int ty = 0; ty < s_ly_pf_h; ++ty) {
+            int by = clampi(s_top - m + ty, s_top, s_bot - 1);
+            const uint32_t *bg = s_bg + by * NES_W;
+            const uint8_t *op = s_snap_bgop + by * NES_W;
+            const uint32_t *wrow = s_world + by * SCROLL_W;
+            const uint8_t *wop = s_world_op + by * SCROLL_W;
+            int wx0 = s_snap_sx[by];
+            uint32_t *full = s_ly_pf + ty * LY_PF_W, *opq = s_ly_pf_op + ty * LY_PF_W;
+            for (int tx = 0; tx < LY_PF_W; ++tx) {
+                int bx = tx - LY_MX;
+                uint32_t px; uint8_t o;
+                if (bx >= 0 && bx < NES_W) { px = bg[bx]; o = op[bx]; }
+                else { int wx = (wx0 + bx) & (SCROLL_W - 1); px = wrow[wx]; o = wop[wx]; }
+                full[tx] = px | 0xFF000000u;
+                opq[tx] = o ? full[tx] : 0;
+            }
+        }
+    }
+    /* Sprite groups: same priority and the same glide. */
+    bool glide = ly_glide();
+    int gof[64];
+    s_ly_ng = 0;
+    s_ly_nbehind = 0;
+    for (int i = 0; i < s_nslots; ++i) {
+        int slot = s_slots[i], x0, y0, rows;
+        bool behind;
+        gof[i] = -1;
+        if (!ly_sprite(slot, &x0, &y0, &rows, &behind)) continue;
+        bool mv = glide && s_gl_ok[slot];
+        float gsx = mv ? s_gsx[slot] : 0, gex = mv ? s_gex[slot] : 0;
+        float gsy = mv ? s_gsy[slot] : 0, gey = mv ? s_gey[slot] : 0;
+        mv = gsx || gex || gsy || gey;
+        int g = 0;
+        while (g < s_ly_ng && !(s_ly_g[g].behind == behind && s_ly_g[g].gsx == gsx && s_ly_g[g].gex == gex &&
+                                s_ly_g[g].gsy == gsy && s_ly_g[g].gey == gey)) ++g;
+        if (g == s_ly_ng) {
+            if (s_ly_ng == LY_MAXG) return false;
+            s_ly_g[g] = (LyGroup){ behind, mv, gsx, gex, gsy, gey, i, x0, y0, x0 + 8, y0 + rows, 0 };
+            s_ly_ng++;
+            s_ly_nbehind += behind;
+        } else {
+            LyGroup *G = &s_ly_g[g];
+            if (x0 < G->x0) G->x0 = x0;
+            if (y0 < G->y0) G->y0 = y0;
+            if (x0 + 8 > G->x1) G->x1 = x0 + 8;
+            if (y0 + rows > G->y1) G->y1 = y0 + rows;
+        }
+        gof[i] = g;
+    }
+    /* Draw order: behind groups first, then front; within each, the group
+     * whose first sprite comes later in s_slots lower down. */
+    int n = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        int start = n;
+        for (int g = 0; g < s_ly_ng; ++g) if (s_ly_g[g].behind == (pass == 0)) s_ly_draw[n++] = g;
+        for (int a = start + 1; a < n; ++a) {           /* first descending */
+            int v = s_ly_draw[a], b = a;
+            while (b > start && s_ly_g[s_ly_draw[b - 1]].first < s_ly_g[v].first) { s_ly_draw[b] = s_ly_draw[b - 1]; --b; }
+            s_ly_draw[b] = v;
+        }
+    }
+    for (int i = 0; i < n; ++i) s_ly_g[s_ly_draw[i]].order = i;
+    for (int g = 0; g < s_ly_ng; ++g) {
+        const LyGroup *G = &s_ly_g[g];
+        for (int y = 0; y < G->y1 - G->y0; ++y) memset(&s_ly_spr[g][y * LY_SPR_W], 0, (size_t)(G->x1 - G->x0) * 4);
+    }
+    /* Pixels in s_slots order; the mask holds positions as at the frame's own
+     * picture (glide offset at phase 0: -1 x the glide when Smooth). */
+    memset(s_ly_own, -1, sizeof(s_ly_own));
+    for (int i = 0; i < s_nslots; ++i) {
+        if (gof[i] < 0) continue;
+        const LyGroup *G = &s_ly_g[gof[i]];
+        LyDraw d = { gof[i], (int)lround(G->gsx), (int)lround(G->gsy) };
+        ly_sprite_pixels(s_slots[i], ly_put, &d);
+    }
+    s_ly_ok = true;
+    return true;
+}
+
+static int ly_add(CycLayer *L, int n, int max, const uint32_t *px, int w, int h, int stride, unsigned slot,
+                  double x, double y, int k, int cx, int cy, int cw, int ch, int ow, int oh)
+{
+    if (n >= max || w <= 0 || h <= 0) return n;
+    if (cw > 0) {                                     /* clip to the picture */
+        int x1 = cx + cw, y1 = cy + ch;
+        if (cx < 0) cx = 0;
+        if (cy < 0) cy = 0;
+        if (x1 > ow) x1 = ow;
+        if (y1 > oh) y1 = oh;
+        cw = x1 - cx; ch = y1 - cy;
+        if (cw <= 0 || ch <= 0) return n;
+    }
+    L[n] = (CycLayer){ .pixels = px, .width = w, .height = h, .stride = stride, .slot = slot,
+                       .version = s_ly_ver, .x = (float)x, .y = (float)y, .scale = (float)k,
+                       .clip_x = cx, .clip_y = cy, .clip_w = cw, .clip_h = ch };
+    return n + 1;
+}
+
+/* The layers for the picture at s_phase, at scale k (picture = ow x oh). */
+static int ly_layers(CycLayer *L, int max, int k, int *pw, int *ph)
+{
+    Crop c = s_crop;
+    if (s_smooth) { c.top += s_margin; c.bottom += s_margin; }
+    int ow = (NES_W - c.left - c.right) * k, oh = (NES_H - c.top - c.bottom) * k;
+    if (ow <= 0 || oh <= 0 || 6 + s_ly_ng > max) return 0;   /* HUD x2, PF, again opaque, + groups */
+    bool pf = s_smooth && s_top >= 0 && s_ly_pf_h > 0;
+    double fx = 0, fy = 0, fx0 = 0;
+    if (pf) {
+        fx = cam_shift(s_phase);
+        fx0 = cam_shift(0);
+        fy = s_smy.off - s_smy.vel * s_phase;
+        fy = fy < -s_margin ? -s_margin : fy > s_margin ? s_margin : fy;
+    }
+    bool glide = ly_glide();
+    double sx = pf ? (glide ? fx : fx0) : 0, sy = pf ? fy : 0;
+    double p = s_phase;
+    int n = 0;
+    int pf_y0 = (s_top - c.top) * k, pf_y1 = (s_bot - c.top) * k;
+    for (int opaque = 0; opaque < 2; ++opaque) {
+        if (opaque) {
+            if (!s_ly_nbehind) break;
+            /* the behind sprites, then the background's opaque pixels over them */
+            for (int i = 0; i < s_ly_ng; ++i) {
+                const LyGroup *G = &s_ly_g[s_ly_draw[i]];
+                if (!G->behind) continue;
+                n = ly_add(L, n, max, s_ly_spr[s_ly_draw[i]], G->x1 - G->x0, G->y1 - G->y0, LY_SPR_W,
+                           LY_SLOT_SPR + s_ly_draw[i],
+                           (G->x0 + sx + G->gsx + (G->gex - G->gsx) * p - c.left) * k, (G->y0 + sy + G->gsy + (G->gey - G->gsy) * p - c.top) * k,
+                           k, 0, 0, ow, oh, ow, oh);
+            }
+        }
+        const uint32_t *hud = opaque ? s_ly_hud_op : s_ly_hud;
+        unsigned hs = opaque ? LY_SLOT_HUD_OP : LY_SLOT_HUD;
+        if (pf) {
+            n = ly_add(L, n, max, hud, NES_W, NES_H, NES_W, hs, -c.left * k, -c.top * k, k, 0, 0, ow, pf_y0, ow, oh);
+            n = ly_add(L, n, max, hud, NES_W, NES_H, NES_W, hs, -c.left * k, -c.top * k, k, 0, pf_y1, ow, oh - pf_y1, ow, oh);
+            n = ly_add(L, n, max, opaque ? s_ly_pf_op : s_ly_pf, LY_PF_W, s_ly_pf_h, LY_PF_W,
+                       opaque ? LY_SLOT_PF_OP : LY_SLOT_PF,
+                       (fx - LY_MX - c.left) * k, (s_top - s_ly_pf_m + fy - c.top) * k,
+                       k, 0, pf_y0, ow, pf_y1 - pf_y0, ow, oh);
+        } else {
+            n = ly_add(L, n, max, hud, NES_W, NES_H, NES_W, hs, -c.left * k, -c.top * k, k, 0, 0, ow, oh, ow, oh);
+        }
+    }
+    for (int i = 0; i < s_ly_ng; ++i) {
+        const LyGroup *G = &s_ly_g[s_ly_draw[i]];
+        if (G->behind) continue;
+        n = ly_add(L, n, max, s_ly_spr[s_ly_draw[i]], G->x1 - G->x0, G->y1 - G->y0, LY_SPR_W,
+                   LY_SLOT_SPR + s_ly_draw[i],
+                   (G->x0 + sx + G->gsx + (G->gex - G->gsx) * p - c.left) * k, (G->y0 + sy + G->gsy + (G->gey - G->gsy) * p - c.top) * k,
+                   k, 0, 0, ow, oh, ow, oh);
+    }
+    *pw = ow;
+    *ph = oh;
+    return n;
+}
+
+/* ---- the self-check (BOS_LAYER_CHECK=1) ---- */
+static uint32_t s_ck_ours[NES_W * NES_H], s_ck_diff[NES_W * NES_H];
+static int s_ck_on = -1, s_ck_dumps;
+static long s_ck_checks, s_ck_bad;
+
+static void ly_check(void)
+{
+    CycLayer L[CYC_MAX_LAYERS];
+    int w = 0, h = 0, k_saved = s_scale;
+    s_scale = 1;
+    int n = ly_layers(L, CYC_MAX_LAYERS, 1, &w, &h);
+    int rw = 0, rh = 0;
+    const uint32_t *real = n > 0 ? present(NULL, &rw, &rh) : NULL;
+    s_scale = k_saved;
+    if (!real || rw != w || rh != h) {
+        fprintf(stderr, "[bos layers] check frame %ld: no comparison (layers %d, %dx%d vs %dx%d)\n", s_frame, n, w, h, rw, rh);
+        return;
+    }
+    for (int i = 0; i < w * h; ++i) s_ck_ours[i] = 0xFF000000u;
+    for (int i = 0; i < n; ++i) {
+        int xi = (int)lround(L[i].x), yi = (int)lround(L[i].y);
+        int cx = 0, cy = 0, cx1 = w, cy1 = h;
+        if (L[i].clip_w > 0) { cx = L[i].clip_x; cy = L[i].clip_y; cx1 = cx + L[i].clip_w; cy1 = cy + L[i].clip_h; }
+        for (int ty = 0; ty < L[i].height; ++ty) {
+            int Y = yi + ty;
+            if (Y < cy || Y >= cy1) continue;
+            for (int tx = 0; tx < L[i].width; ++tx) {
+                int X = xi + tx;
+                if (X < cx || X >= cx1) continue;
+                uint32_t p = L[i].pixels[ty * L[i].stride + tx];
+                if (p >> 24) s_ck_ours[Y * w + X] = p;
+            }
+        }
+    }
+    int bad = 0;
+    for (int i = 0; i < w * h; ++i) {
+        bool d = ((s_ck_ours[i] ^ real[i]) & 0xFFFFFFu) != 0;
+        bad += d;
+        s_ck_diff[i] = d ? 0xFFFF00FFu : (real[i] & 0xFF3F3F3Fu);
+    }
+    s_ck_checks++;
+    if (!bad) {
+        if (s_ck_checks % 10 == 0) fprintf(stderr, "[bos layers] %ld checks, %ld with differences\n", s_ck_checks, s_ck_bad);
+        return;
+    }
+    s_ck_bad++;
+    fprintf(stderr, "[bos layers] check frame %ld: %d px differ (%d layers, %d groups, camera %.2f, phase %.2f)\n",
+            s_frame, bad, n, s_ly_ng, cam_shift(0), s_phase);
+    if (s_ck_dumps < 5) {
+        char p[64];
+        snprintf(p, sizeof p, "layer_check_%ld_real.png", s_frame); cyc_write_png(p, real, w, h);
+        snprintf(p, sizeof p, "layer_check_%ld_ours.png", s_frame); cyc_write_png(p, s_ck_ours, w, h);
+        snprintf(p, sizeof p, "layer_check_%ld_diff.png", s_frame); cyc_write_png(p, s_ck_diff, w, h);
+        s_ck_dumps++;
+    }
+}
+
+static const uint32_t *present(void *ctx, int *width, int *height);
+static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int *height)
+{
+    if (s_prepared != s_frame) {                     /* as present(): 60 pictures a second */
+        int w, h;
+        const uint32_t *live = cyc_render_present(&w, &h);
+        if (!live || w != NES_W || h != NES_H) return 0;
+        prepare(live);
+    }
+    if (s_ly_built != s_prepared || s_ly_built_margin != s_margin) {
+        ly_build();
+        s_ly_built = s_prepared;
+        s_ly_built_margin = s_margin;
+        if (s_ck_on < 0) { const char *e = getenv("BOS_LAYER_CHECK"); s_ck_on = e && e[0] == '1'; }
+        if (s_ck_on && s_ly_ok && s_phase == 0 && s_frame % 60 == 0) ly_check();
+    }
+    int n = 0;
+    if (s_ly_ok) n = ly_layers(layers, max, s_scale, width, height);
+    if (n > 0) return n;
+    /* Not built (no sprite layers, sprite limit on, too many groups): the CPU picture as one layer. */
+    int w = 0, h = 0;
+    const uint32_t *pic = present(ctx, &w, &h);
+    if (!pic || w <= 0 || h <= 0 || max < 1) return 0;
+    layers[0] = (CycLayer){ .pixels = pic, .width = w, .height = h, .stride = w,
+                            .slot = LY_SLOT_SPR + LY_MAXG, .version = 0, .x = 0, .y = 0, .scale = 1 };
+    *width = w;
+    *height = h;
+    return 1;
 }
 
 static void present_phase(void *ctx, double phase)
@@ -1154,6 +1591,7 @@ static CycHostExtras s_extras = {
     .state_loaded    = state_loaded,
     .present_phase   = present_phase,
     .present_from_snapshot = true,
+    .present_layers  = present_layers,
     .menu_items      = BOS_MENU_ITEMS,
     .menu_item_count = BOS_MENU_COUNT,
     .menu_callbacks  = BOS_MENU_CALLBACKS,

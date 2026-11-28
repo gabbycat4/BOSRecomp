@@ -50,3 +50,67 @@ Defaults (what a fresh config.ini gets): Steady glow + Gold highlight,
 Softest camera, no sprite flicker, lower-on-screen-in-front overlaps,
 Player glide Smooth, 60 pictures a second (players with fast monitors
 pick 120/180), edge crop 8, rewind off.
+
+
+Nov 27 (night): diagnosis before the GPU layers (read with ../BOS_GPU_layers_plan.txt)
+- Re-measured p240_b/c.log: 2.5-2.6 pictures per frame (~150/s). Emulation thread
+  median 13.2 ms, p90 22.7 ms while in-between pictures overlap it; serial ~9 ms
+  (normal for this engine: DD2 7.8, MM2 9.9, and DD2 holds 4.00 pictures/frame).
+- Ruled out by reading the code: present() is snapshot-only (frame_end runs on the
+  main thread after the join, so the live re-prepare branch never races); rewind off;
+  replay recorder 0.09 ms/frame; main thread is NOT on the emulation core's SMT sibling.
+- Likely cause: the machine is a Ryzen 7 2700 (Zen+), 8 MB L3 per 4-core CCX, and
+  cyc_affinity puts main in the SAME CCX as emulation. One 4x in-between picture
+  touches ~8-11 MB (s_big 960x872 = 3.3 MB + s_big_op + s_taken memset + the
+  SDL_UpdateTexture copy) = more than the whole L3, every picture. That flushes the
+  recompiled game code/PPU state out of cache -> emulation 2.4x slower. Fits
+  "slow only when a picture lands in the first ms of the frame" (game logic/NMI,
+  biggest code footprint) and "same with CYC_PIN=0" (still shares a CCX).
+- Test (no code): --present-rate 240 --present-scale 1 (picture 0.2 MB). If emulation
+  drops back to ~9 ms, confirmed; GPU layers (~0.3 MB once a frame) is the fix.
+
+- Scale-1 test (p240_k1.log, 93 s): 3.93 pictures/frame, emulation median 11.0 ms,
+  p90 12.3, frames over 15 ms 46% -> 1%. Cache/memory traffic CONFIRMED.
+- Step 1 of the GPU layers plan written (uncommitted):
+  * Engine = the SHARED ~/Projects/nesrecomp (dd2-240hz, f78bdd3): build-play uses it,
+    not BOSRecomp/nesrecomp (left untouched). cyc_host_extras.h: CycLayer
+    (picture-pixel x/y/scale, slot+version, clip) + present_layers at the end of
+    CycHostExtras. cyc_sdl.c: layers_draw / show_layers (texture per slot, upload on
+    version change, SDL_RenderCopyF), show() tries layers first, pacing log marks
+    " gpu" pictures, exit line "[gpu layers] N pictures drawn from layers".
+    CYC_GPU_LAYERS=0 = off. Games without present_layers: unchanged.
+  * BOS: present_layers() = today's present() picture as ONE layer (version 0 =
+    uploaded every picture): must look identical and cost the same. Proves the path.
+  Next: step 2 = real layers built once a frame (BG from s_world, sprite groups, HUD)
+  + once-a-second self-check against present().
+
+- Step 1 result (p240_step1.log vs p240_off.log, same build): layers path on 3.91
+  pictures/frame, emulation 9.4 ms; CYC_GPU_LAYERS=0 3.77, 11.8 ms. (Both far better
+  than Nov 21's 2.52; the rest of that gap is not explained by code changes.)
+- Step 2 written (bos_extras.c, uncommitted): real layers built once a frame
+  (ly_build): HUD (s_bg), PF (512 wide: s_bg + s_world, margin rows), sprite groups by
+  (behind, glide dx, dy) with bounding-box textures; "first to cover decides" via an
+  owner mask at phase-0 positions; HUD/PF opaque copies only when a behind sprite
+  exists. Per picture only positions (ly_layers): same formulas as present()
+  (cam_shift, s_smy, glide t). Fallback = present() as one layer (sprite limit on,
+  no layers, > 26 groups). BOS_LAYER_CHECK=1: once a second compose at scale 1 on
+  the CPU vs present(); prints differences, dumps layer_check_<frame>_*.png (5 max).
+
+- Step 2 RESULT (p240_step2.log, 65 s): 4.00 pictures every frame, emulation 9.1 ms
+  (p99 10.5), in-between picture 0.19 ms (was 1.8). User: "finally 240". No self-check
+  mismatch PNGs. User saw players judder ("a different frame rate", blur) vs the rink.
+- Cause, measured (tools/glidesim/glidesim.py on oam.log + scroll.log, 1118 player
+  tracks): players move unevenly, commonest patterns 0,1,0,1 and 2,3,3,2 px/frame;
+  speed changes frame to frame 68% of the time; the glide copied each step exactly.
+- Even glide (Smooth): average speed over 4 steps, eased 0.5, clamped 0..2 px behind
+  the game, never ahead (sim: speed changes 68% -> 9%, lag <= 2 px; plain 4-frame
+  average was 11% but lags up to 10.5 px). State per player carried through the
+  matched piece (GlState s_gl_prev_st); offsets s_gs*/s_ge* per slot, used by both
+  glide_draw (CPU) and the layers (groups keyed by the offsets). Low lag unchanged.
+
+- Even glide test: user "almost better", still a slight blur / double images on players.
+  Cause (glidesim on oam.log): 13.2% of player-frames were "unsure" (snap to the game's
+  position, history reset). 10.4% = one piece matched a team-mate's identical tile
+  (2 of 3 agree = 66% < 70%). Fix: GL_AGREE 50 with >= 2 agreeing pieces (3.8%), and
+  unsure players keep gliding from their nearest previous piece at their recent speed
+  (st.v rounded) instead of resetting.
