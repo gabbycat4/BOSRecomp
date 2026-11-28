@@ -1,0 +1,49 @@
+BLADES OF STEEL - HANDOFF (Nov 28 2026, ~4 am)
+================================================
+Read this first, then notes.txt (the full diary). Repo: ~/Projects/BOSRecomp.
+Engine: the SHARED ~/Projects/nesrecomp, branch dd2-240hz (build-play uses it,
+not BOSRecomp/nesrecomp). Both committed locally, nothing pushed.
+
+HOW TO RUN
+  cd ~/Projects/BOSRecomp
+  cmake --build build-play
+  ./build-play/bosrecomp
+config.ini (build-play/) now holds: PresentRate 240, NoSpriteLimit 1,
+WideView 64, PeriodMinutes 5. No command-line flags needed.
+Rink memory for wide view: ~/.local/share/BOSRecomp/rink.bin (a clean full
+copy is BOSRecomp/rink_seed.bin, git-ignored: cp it there if the sides look
+patchy).
+
+WHAT WORKS (tested by the user)
+- Steady 240 (GPU layers: engine present_layers + BOS layers).
+- Even player glide, puck glide (normal and wide view).
+- Wide view started with the setting already on (or --wide 64): players,
+  puck, referee off the NES screen; full rink; clock pinned.
+- 5:00 periods by default (menu Game -> Period length for 10/15/20).
+
+NOT YET CONFIRMED BY THE USER (last session ended here)
+1. Switching Picture -> View while the game runs looked squeezed/cut in
+   exclusive fullscreen (Fullscreen = 2). Engine fix 7d17ead refit_window():
+   re-chooses the fullscreen mode / resizes the window when the layered
+   picture changes size. Untested. If still wrong: try Display -> Fullscreen
+   borderless, or just restart the game after changing View.
+2. The last screenshot ("back to the beginning") was WideView 64 with
+   NoSpriteLimit 0: the layers refused to build, so the old narrow picture
+   sat inside the wide frame. Fixed: wide view no longer needs No sprite
+   flicker (ly_build). Config set back to NoSpriteLimit 1. Untested.
+3. "Stutter right at the start of play, centre ice": engine 652306c sizes
+   layer textures as powers of two >= 256 (they were re-created each time a
+   sprite group grew). Untested. To check: CYC_PACING_LOG=file and the exit
+   line "[gpu layers] ... layer textures created" (should be small).
+
+TOOLS (all in BOSRecomp)
+- --flicker-log FILE: objects vanishing/jumping, wide rink on/off, CPU fallbacks.
+- BOS_MOTION_TRACE=FILE, BOS_WIDE_SHOT=1, BOS_RINK_DUMP=1, BOS_LAYER_CHECK=1.
+- tools/wideview/: headless build recipe (Makefile), 6502 disassembler,
+  RAM/ROM analysis scripts. tools/glidesim/: glide simulations.
+
+IDEAS FOR LATER
+- Faceoff crouch pose for players outside the NES view (now skating pose).
+- Decode the rink from the ROM instead of learning it (for public releases:
+  rink_seed.bin is ROM-derived art and must not be shipped).
+- AppImage / README once the user is happy.

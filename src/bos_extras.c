@@ -1330,7 +1330,9 @@ static bool ob_place(int n, uint8_t *id, uint8_t *flags, int *sx, int *sy)
 static bool ly_build(void)
 {
     s_ly_ok = false;
-    if (!s_have_layers || !s_unlimit) return false;
+    /* Wide view draws every object itself, so it never uses the NES's own
+     * 8-per-line sprites: it works whatever No sprite flicker says. */
+    if (!s_have_layers || (!s_unlimit && !s_wide)) return false;
     s_ly_ver++;
     /* HUD: the frame's own background, and its opaque pixels. */
     for (int i = 0; i < NES_W * NES_H; ++i) {
@@ -2105,7 +2107,7 @@ static const RecompRuntimeUiItem s_menu[] = {
     { "bos.view", "Picture", "View",
       "Shows more of the rink to the left and right, with every player and the puck drawn, "
       "including the ones the NES leaves off its screen. Wide: 64 more pixels each side (half as wide again). "
-      "Wider: 96 each side. The rink fills in as you play and is remembered. Needs No sprite flicker.",
+      "Wider: 96 each side. The rink fills in as you play and is remembered.",
       RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, VIEW_CHOICES, 3, VIEW_VALUES },
     { "bos.crop", "Picture", "Edge crop",
       "Hides the screen edges where the NES draws scrolling garbage. Standard: 8 pixels.",
@@ -2181,7 +2183,7 @@ static int menu_enabled(void *ctx, const RecompRuntimeUiItem *it)
 {
     (void)ctx;
     if (key_is(it, "bos.order")) return s_unlimit;
-    if (key_is(it, "bos.view")) return s_unlimit;
+    if (key_is(it, "bos.view")) return 1;
     if (key_is(it, "bos.glide")) return s_present_rate > 60;
     if (key_is(it, "bos.tint")) return s_soft != SOFT_OFF && s_soft != SOFT_NONE;
     return 1;

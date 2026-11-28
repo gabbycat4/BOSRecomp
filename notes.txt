@@ -242,3 +242,11 @@ Likely cause = the engine re-creating layer textures each time a slot grew (spri
 change size every frame), which happens mostly early in a session. Engine fix: texture
 sizes a power of two >= 256 (layer_dim), count printed at exit ("layer textures created").
 To confirm: CYC_PACING_LOG at the start of a session.
+
+Wide view switched live from the menu looked squeezed/cut (user screenshot): the window and the
+exclusive fullscreen mode (Fullscreen = 2) are sized from the start-up picture. Engine
+refit_window() on a layered picture size change (engine commit after 652306c).
+
+Session end: last screenshot = WideView 64 with NoSpriteLimit 0 (layers refused -> narrow CPU
+picture inside the wide frame). Wide view no longer needs No sprite flicker. config.ini set to
+NoSpriteLimit 1, PresentRate 240. HANDOFF.txt written for next time.
