@@ -356,6 +356,14 @@ static GlState  s_gl_prev_st[64];         /* parallel to s_gl_prev */
 static float    s_gsx[64], s_gex[64], s_gsy[64], s_gey[64];   /* per slot: offset at phase 0 and 1 */
 static int      s_glide_saved = GLIDE_SMOOTH, s_glide = GLIDE_SMOOTH;
 
+/* The puck (tile $02, palette 0; measured on oam.log): when it touches a player
+ * the touching rule made it part of him, but its own step differs from his in
+ * 31% of those frames (often 3-8 px), so it jumped at every frame boundary. It
+ * always glides on its own, is matched only to the previous frame's puck, and
+ * within GL_PUCK_REACH (shots move it more than 10 px a frame). */
+enum { BOS_PUCK_TILE = 0x02, GL_PUCK_REACH = 24 };
+static bool is_puck(uint8_t tile, uint8_t attr) { return tile == BOS_PUCK_TILE && !(attr & 0x03); }
+
 static int gl_find(int *parent, int i) { while (parent[i] != i) i = parent[i] = parent[parent[i]]; return i; }
 
 static void glide_frame(bool on, int dx, int dy)
@@ -378,18 +386,21 @@ static void glide_frame(bool on, int dx, int dy)
         for (int i = 0; i < nv; ++i) {
             const uint8_t *o = oam + vis[i] * 4;
             int bd = 1 << 30;
+            bool puck = is_puck(o[1], o[2]);
+            int reach = puck ? GL_PUCK_REACH : GL_REACH;
             has[i] = false;
             nj[i] = -1;
             nd[i] = 1 << 30;
             for (int j = 0; j < s_gl_prev_n; ++j) {
                 const GlSprite *p = &s_gl_prev[j];
+                if (puck != is_puck(p->tile, p->attr)) continue;  /* the puck only to the puck */
                 int ex = o[3] - p->x + dx, ey = o[0] - p->y + dy;
-                if (abs(ex) <= GL_REACH && abs(ey) <= GL_REACH && abs(ex) + abs(ey) < nd[i]) {
+                if (abs(ex) <= reach && abs(ey) <= reach && abs(ex) + abs(ey) < nd[i]) {
                     nd[i] = abs(ex) + abs(ey);                   /* nearest piece, any tile */
                     nj[i] = j;
                 }
                 if (p->tile != o[1] || ((p->attr ^ o[2]) & 0xC0)) continue;   /* palette may flash */
-                if (abs(ex) > GL_REACH || abs(ey) > GL_REACH) continue;
+                if (abs(ex) > reach || abs(ey) > reach) continue;
                 int d = abs(ex) + abs(ey);
                 if (d < bd) { bd = d; mx[i] = ex; my[i] = ey; mj[i] = j; has[i] = true; }
             }
@@ -400,7 +411,9 @@ static void glide_frame(bool on, int dx, int dy)
         for (int i = 0; i < nv; ++i) parent[i] = i;
         for (int i = 0; i < nv; ++i)
             for (int j = i + 1; j < nv; ++j)
-                if (touching(oam + vis[i] * 4, oam + vis[j] * 4, h)) parent[gl_find(parent, i)] = gl_find(parent, j);
+                if (touching(oam + vis[i] * 4, oam + vis[j] * 4, h) &&
+                    !is_puck(oam[vis[i] * 4 + 1], oam[vis[i] * 4 + 2]) && !is_puck(oam[vis[j] * 4 + 1], oam[vis[j] * 4 + 2]))
+                    parent[gl_find(parent, i)] = gl_find(parent, j);
         for (int r = 0; r < nv; ++r) {
             if (gl_find(parent, r) != r) continue;
             int m = 0, top = -1, topn = 0;
@@ -1296,7 +1309,7 @@ static void frame_begin(void *ctx)
 }
 
 /* ---- per frame ---- */
-static FILE *s_log, *s_oam_log;
+static FILE *s_log, *s_oam_log, *s_ram_log;
 
 static void restart(void)
 {
@@ -1365,6 +1378,10 @@ static void frame_end(void *ctx)
         if (live && w == NES_W && h == NES_H) prepare(live);
     }
 
+    if (s_ram_log) {
+        const uint8_t *ram = cyc_cpu_ram();
+        if (ram) fwrite(ram, 1, 2048, s_ram_log);
+    }
     if (s_oam_log) {
         const uint8_t *oam = cyc_render_oam();
         fprintf(s_oam_log, "%ld", f);
@@ -1386,6 +1403,7 @@ static void frame_end(void *ctx)
 static const CycHostOption s_options[] = {
     { "--scroll-log",      true, "FILE: log the playfield scroll and sprite counts every frame" },
     { "--oam-log",         true, "FILE: the frame's 64 sprite entries (Y tile attr X, hex) every frame" },
+    { "--ram-log",         true, "FILE: the 2 KB of CPU RAM at every frame's end (binary, 2048 bytes a frame)" },
     { "--scroll-line",     true, "N: playfield line the scroll is sampled on (default 120)" },
     { "--overscan",        true, "T,B,L,R: crop this many pixels for this run" },
     { "--smooth",          true, "0-3: eased camera off / calm / calmer / slowest for this run" },
@@ -1418,6 +1436,12 @@ static bool option(void *ctx, const char *name, const char *value)
         return true;
     }
     (void)ctx;
+    if (!strcmp(name, "--ram-log")) {
+        if (s_ram_log) fclose(s_ram_log);
+        s_ram_log = fopen(value, "wb");
+        if (!s_ram_log) { perror(value); return false; }
+        return true;
+    }
     if (!strcmp(name, "--scroll-log") || !strcmp(name, "--oam-log")) {
         bool scroll = name[2] == 's';
         FILE **fp = scroll ? &s_log : &s_oam_log;

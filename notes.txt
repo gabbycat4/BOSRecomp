@@ -114,3 +114,41 @@ Nov 27 (night): diagnosis before the GPU layers (read with ../BOS_GPU_layers_pla
   (2 of 3 agree = 66% < 70%). Fix: GL_AGREE 50 with >= 2 agreeing pieces (3.8%), and
   unsure players keep gliding from their nearest previous piece at their recent speed
   (st.v rounded) instead of resetting.
+
+- Committed (local, not pushed): nesrecomp d85f54f (present_layers), BOSRecomp 587ebc5.
+  User: players "slightly better". NEXT: the PUCK stutters/jumps.
+  Ideas to measure first (glidesim on oam.log, puck = small 1-2 piece group, excluded
+  from the player stats so far): the puck changes speed hard (passes/shots up to 7+
+  px/frame, stops dead), so a 4-frame average with a 2 px lag clamp keeps hitting the
+  clamp (jumps); it may need its own rule (raw step or a shorter average). Also check
+  whether the puck's shadow/carrier glide differently (puck vs stick), and how often
+  the puck is unsure (lone piece, fast, maybe > GL_REACH 10 px on shots).
+
+Nov 28: the puck (tools/glidesim/pucksim.py on oam.log): tile $02 palette 0. Alone 1504
+  frames, touching a player 4887 (then merged into his glide group). Its own step
+  differed from the player's in 31% of merged frames (3-8 px typical) -> it jumped at
+  every frame boundary. Shots: 48 frames move > 10 px (beyond GL_REACH).
+  Fix: the puck never joins a player (touching rule skips it), matched only to the
+  previous puck, reach 24 px. Its own even glide = the players' rule (sim on puck
+  runs: speed changes 61% -> 19%, lag <= 2 px; shorter averages were worse).
+
+Nov 28: puck fix tested by the user: "totally fixed" (uncommitted with the --ram-log option).
+
+WIDE VIEW, step A (is it workable?) = YES. Headless build compiled by hand in the
+Cowork shell (tools/wideview/Makefile: build-headless/build.ninja's sources, play
+build's generated C, gcc -O1), route_play.txt 18500 frames, new BOS option
+--ram-log FILE (2 KB RAM per frame). Scripts in tools/wideview/.
+- Camera: $41:$40 = X (0..568, one frame ahead of what the PPU drew), $42 = Y.
+  Rink ~824 px wide (screen 256), only ~46 px taller than the screen.
+- Object table, 13 objects (X = index 0..12), from bank 7 $A095:
+    X lo $03A8+X, X hi $03B5+X, Y $03CF+X
+    screen x $0325+X (= X - cam), screen y $0313+X (= Y - $42)
+    $0301+X sprite/animation id, set to 0 when the object is off screen
+    $0337+X drawing flags (bit $20 = behind, set near the goals), $04C6+X anim counter
+  0-9 skaters, 10/11 probably goalies/ref, 12 the puck (also read alone at bank 0 $AB6A).
+  Check: whenever an object is on screen a sprite is within 12 px 97-98% of the time.
+- Off screen the game keeps simulating: objects move 22-29% of frames (on screen
+  27-41%); only the sprite id is cleared. So for a wider view we must draw off-screen
+  players ourselves: learn/decode sprite id -> pieces (metasprite) and pick a pose.
+NEXT (step B/C): find the metasprite table (what turns $0301 into OAM entries), how
+  $0301 is chosen (facing + $04C6), full rink picture, then a "View" menu option.
