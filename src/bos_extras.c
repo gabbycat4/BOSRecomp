@@ -64,6 +64,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <sys/stat.h>
 
 enum {
     NES_W = 256,
@@ -134,7 +135,7 @@ static uint8_t  s_snap_oam[256];
 static uint8_t  s_snap_chr[0x2000];
 static uint8_t  s_snap_mask[NES_H], s_snap_tall[NES_H];
 static uint16_t s_snap_table[NES_H];
-static int      s_snap_sx[NES_H];
+static int      s_snap_sx[NES_H], s_snap_wy[NES_H];
 static uint32_t s_snap_col[32];
 
 static void snapshot(const uint32_t *native)
@@ -148,6 +149,7 @@ static void snapshot(const uint32_t *native)
         s_snap_tall[y] = cyc_render_line_sprite16(y);
         s_snap_table[y] = cyc_render_line_sprite_table(y);
         s_snap_sx[y] = cyc_render_line_scroll_x(y);
+        s_snap_wy[y] = cyc_render_line_scroll_y(y);
     }
     for (int i = 0; i < 32; ++i) s_snap_col[i] = cyc_render_color(i);
 }
@@ -364,6 +366,33 @@ static int      s_glide_saved = GLIDE_SMOOTH, s_glide = GLIDE_SMOOTH;
 enum { BOS_PUCK_TILE = 0x02, GL_PUCK_REACH = 24 };
 static bool is_puck(uint8_t tile, uint8_t attr) { return tile == BOS_PUCK_TILE && !(attr & 0x03); }
 
+/* One frame of a mover's even glide: step = his movement this frame (px);
+ * gs/ge = his drawn offset from the game's position at phase 0 and 1. */
+static void gl_even(GlState *st, const int step[2], float gs[2], float ge[2])
+{
+    for (int a = 0; a < 2; ++a) {
+        for (int q = GL_AVG_N - 1; q > 0; --q) st->h[a][q] = st->h[a][q - 1];
+        st->h[a][0] = (int8_t)step[a];
+    }
+    if (st->n < GL_AVG_N) st->n++;
+    for (int a = 0; a < 2; ++a) {
+        double avg = 0;
+        for (int q = 0; q < st->n; ++q) avg += st->h[a][q];
+        avg /= st->n;
+        double s0 = st->o[a] - step[a];                 /* where he is shown now, from the game's position */
+        double v = st->v[a] + GL_EASE * (avg - st->v[a]);
+        double e = s0 + v;
+        double lo = avg >= 0 ? -GL_LAG : 0, hi = avg >= 0 ? 0 : GL_LAG;
+        if (e < lo) e = lo;
+        if (e > hi) e = hi;
+        st->v[a] = (float)(e - s0);
+        st->o[a] = (float)e;
+        gs[a] = (float)s0;
+        ge[a] = (float)e;
+        if (s_glide != GLIDE_SMOOTH) { gs[a] = 0; ge[a] = (float)step[a]; }
+    }
+}
+
 static int gl_find(int *parent, int i) { while (parent[i] != i) i = parent[i] = parent[parent[i]]; return i; }
 
 static void glide_frame(bool on, int dx, int dy)
@@ -446,27 +475,7 @@ static void glide_frame(bool on, int dx, int dy)
                 top = -1;
             }
             float gs[2], ge[2];
-            for (int a = 0; a < 2; ++a) {
-                for (int q = GL_AVG_N - 1; q > 0; --q) st.h[a][q] = st.h[a][q - 1];
-                st.h[a][0] = (int8_t)step[a];
-            }
-            if (st.n < GL_AVG_N) st.n++;
-            for (int a = 0; a < 2; ++a) {
-                double avg = 0;
-                for (int q = 0; q < st.n; ++q) avg += st.h[a][q];
-                avg /= st.n;
-                double s0 = st.o[a] - step[a];                 /* where he is shown now, from the game's position */
-                double v = st.v[a] + GL_EASE * (avg - st.v[a]);
-                double e = s0 + v;
-                double lo = avg >= 0 ? -GL_LAG : 0, hi = avg >= 0 ? 0 : GL_LAG;
-                if (e < lo) e = lo;
-                if (e > hi) e = hi;
-                st.v[a] = (float)(e - s0);
-                st.o[a] = (float)e;
-                gs[a] = (float)s0;
-                ge[a] = (float)e;
-                if (s_glide != GLIDE_SMOOTH) { gs[a] = 0; ge[a] = (float)step[a]; }
-            }
+            gl_even(&st, step, gs, ge);
             for (int i = 0; i < nv; ++i) {
                 if (gl_find(parent, i) != r) continue;
                 s_gdx[vis[i]] = (int8_t)step[0];
@@ -596,6 +605,7 @@ static long s_prepared = -1;
 static bool s_have_layers;
 
 static void build_world(void);
+static void rink_learn(void);
 
 static void prepare(const uint32_t *native)
 {
@@ -607,6 +617,7 @@ static void prepare(const uint32_t *native)
     if (s_smooth) build_world();
     if (s_unlimit) sprite_layer_all(0, NES_H);
     else sprite_layer_native(native, 0, NES_H);
+    rink_learn();
 }
 
 static int floordiv(int a, int k) { return a >= 0 ? a / k : -((-a + k - 1) / k); }
@@ -887,7 +898,7 @@ static const uint32_t *present(void *ctx, int *width, int *height)
  * scale 1 and compared with present()'s own picture; differences are
  * printed and the first few dumped as PNGs (layer_check_*.png). */
 #include "cyc_png.h"
-enum { LY_MX = 128, LY_PF_W = NES_W + 2 * LY_MX, LY_PF_HMAX = NES_H + 2 * (BOS_SMOOTH_MARGIN_MAX + 1),
+enum { LY_MX = 128, LY_PF_W = NES_W + 2 * LY_MX, LY_PF_WMAX = NES_W + 2 * (128 + 104), LY_PF_HMAX = NES_H + 2 * (BOS_SMOOTH_MARGIN_MAX + 1),
        LY_MAXG = 24, LY_SPR_W = NES_W + 16, LY_SPR_H = NES_H + 16,
        LY_MASK_O = 32, LY_MASK_W = NES_W + 2 * LY_MASK_O, LY_MASK_H = NES_H + 2 * LY_MASK_O,
        LY_SLOT_HUD = 0, LY_SLOT_PF, LY_SLOT_HUD_OP, LY_SLOT_PF_OP, LY_SLOT_SPR };
@@ -897,9 +908,12 @@ typedef struct {
     int first;                 /* its first index in s_slots (lower = nearer the top) */
     int x0, y0, x1, y1;        /* bounding box, native px */
     int order;                 /* draw position among the sprite layers, 0 = bottom */
+    int obj;                   /* wide view: the object (0..15) it draws, -1: OAM sprites */
+    bool fixed;                /* screen-fixed (the clock): not moved by the camera */
 } LyGroup;
 static uint32_t s_ly_hud[NES_W * NES_H], s_ly_hud_op[NES_W * NES_H];
-static uint32_t s_ly_pf[LY_PF_W * LY_PF_HMAX], s_ly_pf_op[LY_PF_W * LY_PF_HMAX];
+static uint32_t s_ly_pf[LY_PF_WMAX * LY_PF_HMAX], s_ly_pf_op[LY_PF_WMAX * LY_PF_HMAX];
+static int      s_ly_pf_w = LY_PF_W, s_ly_mx = LY_MX;    /* the rink texture's width and left margin */
 static uint32_t s_ly_spr[LY_MAXG][LY_SPR_W * LY_SPR_H];
 static int8_t   s_ly_own[LY_MASK_W * LY_MASK_H];
 static LyGroup  s_ly_g[LY_MAXG];
@@ -968,6 +982,324 @@ static void ly_put(void *u, int x, int y, uint32_t colour)
     if (!*dst) *dst = colour;                                  /* under it: kept for gliding apart */
 }
 
+/* ---- Wide view (WideView: extra rink each side, native px) ----
+ * The NES shows 256 of the rink's ~824 px. In wide view the picture is
+ * 256 + 2 * s_wide wide, centred on the game's own view; the extra rink comes
+ * from a memory of every rink column seen so far (unseen ones: the mirrored
+ * side, the rink being symmetric), and every object is drawn by a copy of the
+ * game's own sprite builder from its object table, so players off the NES
+ * screen are drawn too. Measured in ../BOS_wide notes (notes.txt, tools/wideview):
+ *   camera X $41:$40 and Y $42 (previous frame's = the scroll drawn now)
+ *   objects n = 0..15: sprite id $0300+n, screen y $0312+n, screen x $0324+n,
+ *     flags $0336+n; n = 1..13 (objects 0..12: 10 skaters, goalies, puck) also
+ *     X $03A7+n / $03B4+n (lo/hi), Y $03CE+n, action $049E+n, direction $038D+n,
+ *     anim step $041C+n. The game clears the id of an off-screen object.
+ *   builder: bank 0 $81B2 with the pointer table at bank 0 $8316;
+ *   pose: bank 7 $DE1E (tables $DF39 $DF79 $E02D-$E030 $E048); 93% of skater
+ *   poses recomputed exactly, the rest are special poses (faceoff stance). */
+#include "hw_internal.h"
+/* RINK_MIRROR: the rink is symmetric about column 415.5 (centre line 414-417;
+ * 81/750, 131/700, 218/613, 298/533 pair up), so X mirrors to 831 - X.
+ * RINK_END: the camera reaches 568, so the rink ends at 568 + 256. */
+enum { WIDE_MAX = 128, OB_N = 16, RINK_W = 1024, RINK_H = 480, RINK_MIRROR = 831, RINK_END = 824 };
+typedef struct {
+    uint8_t id, sy, sx, flags, act, dir, anim;
+    bool pos;                    /* n = 1..13: rink position known */
+    int X, Y;
+} BosObj;
+static int      s_wide_saved = 0, s_wide = 0;
+static BosObj   s_ob_now[OB_N], s_ob_draw[OB_N];
+static bool     s_ob_have_now, s_ob_have_draw;
+static int      s_cam_now, s_cam_draw, s_camy_now, s_camy_draw, s_mode_now, s_mode_draw;
+static bool     s_ly_wide_on;
+static int      s_ly_leftover;                    /* test: OAM sprites not claimed by an object (not the clock) */                     /* the layers were built with the wide rink */
+static bool     s_rink_loaded;
+static long     s_rink_new;                       /* columns learned since the last save */
+static uint8_t  s_ob_last_id[OB_N];
+static GlState  s_ob_gl[OB_N];
+static float    s_ob_gs[OB_N][2], s_ob_ge[OB_N][2];
+static uint8_t  s_ob_age[OB_N];
+static uint32_t s_rink[RINK_H * RINK_W];
+static uint8_t  s_rink_st[RINK_H * RINK_W];       /* 0 unseen, 1 transparent, 2 opaque */
+
+static uint8_t prg(int bank, uint16_t addr)
+{
+    uint32_t off = (uint32_t)bank * 0x4000u + (addr & 0x3FFFu);
+    return off < hw_cart.prg_len ? hw_cart.prg[off] : 0;
+}
+
+static void wide_reset(void)
+{
+    memset(s_rink_st, 0, sizeof(s_rink_st));
+    memset(s_ob_gl, 0, sizeof(s_ob_gl));
+    memset(s_ob_gs, 0, sizeof(s_ob_gs));
+    memset(s_ob_ge, 0, sizeof(s_ob_ge));
+    memset(s_ob_last_id, 0, sizeof(s_ob_last_id));
+    s_ob_have_now = s_ob_have_draw = false;
+    s_rink_loaded = false;
+    s_rink_new = 0;
+}
+
+/* The rink memory is kept between runs, so the whole rink is known from the
+ * first faceoff once it has been seen in any game:
+ * $XDG_DATA_HOME (else ~/.local/share)/BOSRecomp/rink.bin. */
+enum { RINK_ROWS_SAVED = 320 };
+static bool rink_path(char *out, size_t n)
+{
+    const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
+    if (x && *x) snprintf(out, n, "%s/BOSRecomp", x);
+    else if (h && *h) snprintf(out, n, "%s/.local/share/BOSRecomp", h);
+    else return false;
+    return true;
+}
+static void rink_load(void)
+{
+    s_rink_loaded = true;
+    char dir[512], path[600];
+    if (!rink_path(dir, sizeof dir)) return;
+    snprintf(path, sizeof path, "%s/rink.bin", dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    char magic[8];
+    if (fread(magic, 1, 8, f) == 8 && !memcmp(magic, "BOSRINK2", 8) &&
+        fread(s_rink_st, 1, RINK_ROWS_SAVED * RINK_W, f) == (size_t)RINK_ROWS_SAVED * RINK_W &&
+        fread(s_rink, 4, RINK_ROWS_SAVED * RINK_W, f) == (size_t)RINK_ROWS_SAVED * RINK_W) {
+        fprintf(stderr, "[bos wide] rink memory loaded from %s\n", path);
+    } else {
+        memset(s_rink_st, 0, sizeof(s_rink_st));
+    }
+    fclose(f);
+}
+static void rink_save(void)
+{
+    char dir[512], path[600], tmp[620];
+    if (!rink_path(dir, sizeof dir)) return;
+    char part[512];
+    for (size_t i = 1; dir[i] && i < sizeof part; ++i)      /* mkdir -p */
+        if (dir[i] == '/') { memcpy(part, dir, i); part[i] = 0; mkdir(part, 0755); }
+    mkdir(dir, 0755);
+    snprintf(path, sizeof path, "%s/rink.bin", dir);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return;
+    bool ok = fwrite("BOSRINK2", 1, 8, f) == 8 &&
+              fwrite(s_rink_st, 1, RINK_ROWS_SAVED * RINK_W, f) == (size_t)RINK_ROWS_SAVED * RINK_W &&
+              fwrite(s_rink, 4, RINK_ROWS_SAVED * RINK_W, f) == (size_t)RINK_ROWS_SAVED * RINK_W;
+    if (fclose(f) != 0) ok = false;
+    if (ok) rename(tmp, path);
+    else remove(tmp);
+}
+
+/* bank 7 $DE1E: the pose the game would give object (0..12) o now. */
+static uint8_t ob_pose(const BosObj *b)
+{
+    uint8_t act = b->act, d = b->dir, an = b->anim;
+    if (act && act < 0x0B) {
+        if (act >= 9) return prg(7, (uint16_t)(0xE048 + act));
+        int y4 = act * 4, Y = (d * 4 + prg(7, (uint16_t)(0xE030 + y4))) & 0xFF;
+        return prg(7, (uint16_t)(0xDF79 + ((Y | an) & 0xFF)));
+    }
+    uint8_t base = prg(7, (uint16_t)(0xDF39 + (((d * 8) | an) & 0xFF)));
+    if (act < 0x0B) return base;
+    return (uint8_t)(base + (act >= 0x0C ? 0x0F : 0x5F));
+}
+
+/* The frame's end: the object table as the next frame will draw it. The
+ * frame just drawn used the previous one (s_ob_draw). */
+static void wide_frame(void)
+{
+    const uint8_t *r = cyc_cpu_ram();
+    if (!r) return;
+    BosObj prev[OB_N];
+    bool had = s_ob_have_draw;
+    memcpy(prev, s_ob_draw, sizeof(prev));
+    memcpy(s_ob_draw, s_ob_now, sizeof(s_ob_draw));
+    s_ob_have_draw = s_ob_have_now;
+    s_cam_draw = s_cam_now;
+    s_camy_draw = s_camy_now;
+    s_mode_draw = s_mode_now;
+    s_cam_now = r[0x40] | r[0x41] << 8;
+    s_camy_now = r[0x42];
+    s_mode_now = r[0x30];
+    for (int n = 0; n < OB_N; ++n) {
+        BosObj *b = &s_ob_now[n];
+        b->id = r[0x300 + n]; b->sy = r[0x312 + n]; b->sx = r[0x324 + n]; b->flags = r[0x336 + n];
+        b->pos = n >= 1 && n <= 13;
+        if (b->pos) {
+            b->X = r[0x3A7 + n] | r[0x3B4 + n] << 8;
+            b->Y = r[0x3CE + n];
+            b->act = r[0x49E + n]; b->dir = r[0x38D + n]; b->anim = r[0x41C + n];
+        }
+    }
+    s_ob_have_now = true;
+    /* the drawn frame's objects: last ids, flash age, even glide from their rink movement */
+    for (int n = 0; n < OB_N; ++n) {
+        const BosObj *b = &s_ob_draw[n], *p = &prev[n];
+        if (b->id) s_ob_last_id[n] = b->id;
+        bool flash = n >= 1 && n <= 10 && b->id && (b->flags & 3) == 3;
+        s_ob_age[n] = flash ? 0 : s_ob_age[n] < 255 ? (uint8_t)(s_ob_age[n] + 1) : 255;
+        int step[2] = { 0, 0 };
+        bool ok = had && s_ob_have_draw && b->pos && p->pos;
+        if (ok) {
+            step[0] = b->X - p->X;
+            step[1] = (int)(int8_t)(uint8_t)(b->Y - p->Y);
+            if (abs(step[0]) > GL_PUCK_REACH || abs(step[1]) > GL_PUCK_REACH) ok = false;   /* a jump: start again */
+        }
+        if (!ok) {
+            memset(&s_ob_gl[n], 0, sizeof(s_ob_gl[n]));
+            s_ob_gs[n][0] = s_ob_gs[n][1] = s_ob_ge[n][0] = s_ob_ge[n][1] = 0;
+            continue;
+        }
+        gl_even(&s_ob_gl[n], step, s_ob_gs[n], s_ob_ge[n]);
+    }
+}
+
+/* The rink memory: the frame's own background (columns 8..255, as drawn) at
+ * its absolute rink position. Only on the rink (camera in range, the whole
+ * screen one scrolling playfield). */
+/* $30 is the game's mode: 0 title, 1-2 menus, 3 team intro, then per faceoff
+ * 5, 6, 7 (play), 8, 9 (the scoreboard between goals: drawn as background,
+ * never learned), 19 the end. */
+static bool wide_on_rink(void)
+{
+    bool mode = s_mode_draw == 3 || (s_mode_draw >= 5 && s_mode_draw <= 9);
+    return mode && s_ob_have_draw && s_top == 0 && s_bot == NES_H && s_cam_draw <= RINK_W - NES_W && s_camy_draw < 64;
+}
+/* Mode 9 (the scoreboard between goals) sits at centre ice: its sides come
+ * from the rink memory, but it is never learned and has no players. */
+static bool wide_objects(void) { return wide_on_rink() && s_mode_draw != 9; }
+
+static void rink_learn(void)
+{
+    if (!s_wide || !wide_on_rink() || s_mode_draw == 3 || s_mode_draw == 9) return;   /* not the intro or the scoreboard */
+    if (!s_rink_loaded) rink_load();
+    for (int y = 8; y < NES_H - 8; ++y) {     /* not the overscan lines: the game repaints rows there while scrolling */
+        int wy = s_snap_wy[y];
+        if (wy < 0 || wy >= RINK_H) continue;
+        int d = (s_snap_sx[y] - s_cam_draw) & (SCROLL_W - 1);
+        if (d >= SCROLL_W / 2) d -= SCROLL_W;
+        int A = s_cam_draw + d;
+        for (int x = 8; x < NES_W; ++x) {
+            int X = A + x;
+            if (X < 0 || X >= RINK_W) continue;
+            if (!s_rink_st[wy * RINK_W + X] && wy < RINK_ROWS_SAVED) s_rink_new++;
+            s_rink[wy * RINK_W + X] = s_bg[y * NES_W + x] | 0xFF000000u;
+            s_rink_st[wy * RINK_W + X] = s_snap_bgop[y * NES_W + x] ? 2 : 1;
+        }
+    }
+    if (s_rink_new && s_frame % 600 == 0) { rink_save(); s_rink_new = 0; }
+    static int dump = -1;
+    if (dump < 0) { const char *e = getenv("BOS_RINK_DUMP"); dump = e && e[0] == '1'; }
+    if (dump && s_frame % 600 == 0) {
+        static uint32_t img[RINK_H * RINK_W];
+        for (int i = 0; i < RINK_H * RINK_W; ++i) img[i] = s_rink_st[i] ? s_rink[i] : 0xFFFF00FFu;
+        cyc_write_png("rink_memory.png", img, RINK_W, RINK_H);
+    }
+}
+
+/* The rink at world row wy, absolute column X: seen, else mirrored, else the backdrop. */
+static uint32_t rink_px(int wy, int X, uint8_t *opaque)
+{
+    if (wy >= 0 && wy < RINK_H) {
+        if (X >= 0 && X < RINK_W && s_rink_st[wy * RINK_W + X]) {
+            *opaque = s_rink_st[wy * RINK_W + X] == 2;
+            return s_rink[wy * RINK_W + X];
+        }
+        int M = RINK_MIRROR - X;
+        if (M >= 0 && M < RINK_W && s_rink_st[wy * RINK_W + M]) {
+            *opaque = s_rink_st[wy * RINK_W + M] == 2;
+            return s_rink[wy * RINK_W + M];
+        }
+    }
+    *opaque = 0;
+    return s_snap_col[0] | 0xFF000000u;
+}
+
+/* One object's colour: the steady glow / soft flash rules of sprite_colour,
+ * by object (n) instead of OAM slot. */
+static uint32_t ob_colour(int n, int pal, bool team, int v)
+{
+    uint32_t c = s_snap_col[16 + pal * 4 + v];
+    bool touched = s_soft && n >= 1 && n <= 10 && team &&
+                   ((s_soft == SOFT_PULSE || s_soft == SOFT_STEADY) ? s_ob_age[n] <= FLASH_HOLD : pal == 3);
+    if (!touched) return c;
+    int ownp = pal == 3 ? (n - 1) & 1 : pal;
+    uint32_t own = s_snap_col[16 + ownp * 4 + v];
+    uint32_t flash = s_tint ? TINTS[s_tint] : s_snap_col[16 + 3 * 4 + v];
+    if (s_soft == SOFT_NONE) return own;
+    if (s_soft == SOFT_SOFT) return mix(own, flash, FLASH_SOFT_PERCENT);
+    if (s_soft == SOFT_STEADY) return mix(own, flash, STEADY_PERCENT);
+    return mix(own, flash, pulse_percent());
+}
+
+/* bank 0 $81B2: object n's pieces at screen (sx, sy), x NOT clipped (wide).
+ * clip: drop pieces outside 0..255 as the game does (to find its own OAM). */
+typedef struct { int y, x; uint8_t tile, attr; bool team; } ObPiece;
+static int ob_pieces(uint8_t id, uint8_t flags, int sy, int sx, bool clip, ObPiece *out, int max)
+{
+    uint16_t p = (uint16_t)(prg(0, (uint16_t)(0x8316 + id * 2)) | prg(0, (uint16_t)(0x8317 + id * 2)) << 8);
+    if (p < 0x8000 || p >= 0xC000) return 0;
+    int n = prg(0, p), k = 0;
+    uint8_t b0b = flags & 0x60;
+    bool hflip = (flags & 0x40) != 0;
+    for (int i = 0; i < n && k < max; ++i) {
+        uint16_t q = (uint16_t)(p + 1 + i * 4);
+        int dy = prg(0, q), tile = prg(0, (uint16_t)(q + 1)), a = prg(0, (uint16_t)(q + 2)), dx = prg(0, (uint16_t)(q + 3));
+        bool team = true;
+        uint8_t attr;
+        if ((a & 0x80) && (a & 0x04)) { attr = (uint8_t)((a & 0x7F) ^ b0b); team = false; }
+        else attr = (uint8_t)(a ^ flags);
+        attr &= 0xE3;                       /* the PPU keeps no bits 2-4 (the game writes 6, OAM holds 2) */
+        if (hflip) dx = (~dx + 0xF8 + 1) & 0xFF;
+        int x = dx & 0x80 ? sx + dx - 256 : sx + dx;
+        if (clip && (x < 0 || x > 255)) continue;
+        out[k++] = (ObPiece){ (dy + sy) & 0xFF, x, (uint8_t)tile, attr, team };
+    }
+    return k;
+}
+
+/* Which OAM slots of the drawn frame are the objects' own (drawn instead by
+ * the object layers in wide view): those equal to a piece the game built. */
+static bool s_ob_oam_used[64];
+static void wide_mark_oam(void)
+{
+    memset(s_ob_oam_used, 0, sizeof(s_ob_oam_used));
+    ObPiece pc[64];
+    for (int n = 0; n < OB_N; ++n) {
+        const BosObj *b = &s_ob_draw[n];
+        if (!b->id) continue;
+        int k = ob_pieces(b->id, b->flags, b->sy, b->sx, true, pc, 64);
+        for (int i = 0; i < k; ++i)
+            for (int s = 0; s < 64; ++s) {
+                const uint8_t *o = s_snap_oam + s * 4;
+                if (o[0] == pc[i].y && o[1] == pc[i].tile && o[2] == pc[i].attr && o[3] == pc[i].x) { s_ob_oam_used[s] = true; break; }
+            }
+    }
+}
+
+/* Object n's id and screen position for the drawn frame (wide view); false: not drawn. */
+static bool ob_place(int n, uint8_t *id, uint8_t *flags, int *sx, int *sy)
+{
+    const BosObj *b = &s_ob_draw[n];
+    uint8_t i = b->id, f = b->flags;
+    if (b->pos) {
+        *sx = b->X - s_cam_draw;
+        *sy = (b->Y - s_camy_draw) & 0xFF;
+        if (!i) {
+            i = n <= 10 ? ob_pose(b) : s_ob_last_id[n];
+            if (n <= 10) f = (uint8_t)((f & ~3) | ((n - 1) & 1));   /* team colours off screen */
+        }
+    } else {
+        if (!i) return false;
+        *sx = b->sx;
+        *sy = b->sy;
+    }
+    if (!i || *sx < -s_wide - 40 || *sx > NES_W + s_wide + 40) return false;
+    *id = i;
+    *flags = f;
+    return true;
+}
+
 static bool ly_build(void)
 {
     s_ly_ok = false;
@@ -982,6 +1314,11 @@ static bool ly_build(void)
     /* The rink: native columns -LY_MX .. NES_W + LY_MX, rows s_top - m .. s_bot + m
      * (edge rows repeated, as present() clamps them). */
     s_ly_pf_h = 0;
+    bool wide = s_wide > 0 && wide_on_rink();
+    if (wide && !s_rink_loaded) rink_load();
+    s_ly_wide_on = wide;
+    s_ly_mx = s_wide > 0 ? s_wide + 104 : LY_MX;           /* the eased camera trails up to 96 px */
+    s_ly_pf_w = NES_W + 2 * s_ly_mx;
     if (s_smooth && s_top >= 0) {
         int m = s_margin + 1;
         s_ly_pf_m = m;
@@ -993,11 +1330,16 @@ static bool ly_build(void)
             const uint32_t *wrow = s_world + by * SCROLL_W;
             const uint8_t *wop = s_world_op + by * SCROLL_W;
             int wx0 = s_snap_sx[by];
-            uint32_t *full = s_ly_pf + ty * LY_PF_W, *opq = s_ly_pf_op + ty * LY_PF_W;
-            for (int tx = 0; tx < LY_PF_W; ++tx) {
-                int bx = tx - LY_MX;
+            int dA = (wx0 - s_cam_draw) & (SCROLL_W - 1);
+            if (dA >= SCROLL_W / 2) dA -= SCROLL_W;
+            int A = s_cam_draw + dA;                            /* the line's absolute rink column 0 */
+            uint32_t *full = s_ly_pf + ty * s_ly_pf_w, *opq = s_ly_pf_op + ty * s_ly_pf_w;
+            for (int tx = 0; tx < s_ly_pf_w; ++tx) {
+                int bx = tx - s_ly_mx;
                 uint32_t px; uint8_t o;
                 if (bx >= 0 && bx < NES_W) { px = bg[bx]; o = op[bx]; }
+                else if (wide) px = rink_px(s_snap_wy[by], A + bx, &o);
+                else if (s_wide) { px = 0xFF000000u; o = 0; }   /* wide view off the rink (fights, menus): black sides */
                 else { int wx = (wx0 + bx) & (SCROLL_W - 1); px = wrow[wx]; o = wop[wx]; }
                 full[tx] = px | 0xFF000000u;
                 opq[tx] = o ? full[tx] : 0;
@@ -1009,21 +1351,30 @@ static bool ly_build(void)
     int gof[64];
     s_ly_ng = 0;
     s_ly_nbehind = 0;
+    s_ly_leftover = 0;
+    bool wobj = wide && wide_objects();
+    if (wobj) wide_mark_oam();
     for (int i = 0; i < s_nslots; ++i) {
         int slot = s_slots[i], x0, y0, rows;
         bool behind;
         gof[i] = -1;
+        if (wobj && s_ob_oam_used[slot]) continue;              /* drawn with its object */
         if (!ly_sprite(slot, &x0, &y0, &rows, &behind)) continue;
-        bool mv = glide && s_gl_ok[slot];
+        if (wobj && !((s_snap_oam[slot * 4 + 2] & 3) == 3 && s_snap_oam[slot * 4] < 40)) s_ly_leftover++;
+        /* the clock: palette 3 digits ($E0-$FF, or $00) near the top of the screen */
+        const uint8_t *so = s_snap_oam + slot * 4;
+        bool fixed = (so[2] & 3) == 3 && (so[1] >= 0xE0 || so[1] == 0x00) && so[0] < 40;
+        bool mv = glide && s_gl_ok[slot] && !fixed;
         float gsx = mv ? s_gsx[slot] : 0, gex = mv ? s_gex[slot] : 0;
         float gsy = mv ? s_gsy[slot] : 0, gey = mv ? s_gey[slot] : 0;
         mv = gsx || gex || gsy || gey;
         int g = 0;
         while (g < s_ly_ng && !(s_ly_g[g].behind == behind && s_ly_g[g].gsx == gsx && s_ly_g[g].gex == gex &&
-                                s_ly_g[g].gsy == gsy && s_ly_g[g].gey == gey)) ++g;
+                                s_ly_g[g].gsy == gsy && s_ly_g[g].gey == gey && s_ly_g[g].fixed == fixed &&
+                                s_ly_g[g].obj < 0)) ++g;
         if (g == s_ly_ng) {
             if (s_ly_ng == LY_MAXG) return false;
-            s_ly_g[g] = (LyGroup){ behind, mv, gsx, gex, gsy, gey, i, x0, y0, x0 + 8, y0 + rows, 0 };
+            s_ly_g[g] = (LyGroup){ behind, mv, gsx, gex, gsy, gey, i, x0, y0, x0 + 8, y0 + rows, 0, -1, fixed };
             s_ly_ng++;
             s_ly_nbehind += behind;
         } else {
@@ -1034,6 +1385,41 @@ static bool ly_build(void)
             if (y0 + rows > G->y1) G->y1 = y0 + rows;
         }
         gof[i] = g;
+    }
+    /* Wide view: every object from its table, one group each, ordered by how
+     * low on the screen it stands (lower in front), under the leftover OAM
+     * sprites (the clock). */
+    static ObPiece pcs[OB_N][64];
+    static int npcs[OB_N];
+    memset(npcs, 0, sizeof(npcs));
+    if (wobj) {
+        bool tall = s_snap_tall[120];
+        for (int ob = 0; ob < OB_N; ++ob) {
+            uint8_t id, fl;
+            int sx, sy;
+            npcs[ob] = 0;
+            if (!ob_place(ob, &id, &fl, &sx, &sy)) continue;
+            int k = ob_pieces(id, fl, sy, sx, false, pcs[ob], 64);
+            if (!k) continue;
+            int x0 = 1 << 30, y0 = 1 << 30, x1 = -(1 << 30), y1 = -(1 << 30);
+            for (int i = 0; i < k; ++i) {
+                int py = pcs[ob][i].y + 1;
+                if (pcs[ob][i].x < x0) x0 = pcs[ob][i].x;
+                if (pcs[ob][i].x + 8 > x1) x1 = pcs[ob][i].x + 8;
+                if (py < y0) y0 = py;
+                if (py + (tall ? 16 : 8) > y1) y1 = py + (tall ? 16 : 8);
+            }
+            if (x1 - x0 > LY_SPR_W || y1 - y0 > LY_SPR_H) continue;
+            if (s_ly_ng == LY_MAXG) return false;
+            bool mv = glide;
+            int g = s_ly_ng++;
+            s_ly_g[g] = (LyGroup){ (fl & 0x20) != 0, mv,
+                                   mv ? s_ob_gs[ob][0] : 0, mv ? s_ob_ge[ob][0] : 0,
+                                   mv ? s_ob_gs[ob][1] : 0, mv ? s_ob_ge[ob][1] : 0,
+                                   100 + (400 - y1), x0, y0, x1, y1, 0, ob, false };
+            s_ly_nbehind += (fl & 0x20) != 0;
+            npcs[ob] = k;
+        }
     }
     /* Draw order: behind groups first, then front; within each, the group
      * whose first sprite comes later in s_slots lower down. */
@@ -1060,6 +1446,35 @@ static bool ly_build(void)
         const LyGroup *G = &s_ly_g[gof[i]];
         LyDraw d = { gof[i], (int)lround(G->gsx), (int)lround(G->gsy) };
         ly_sprite_pixels(s_slots[i], ly_put, &d);
+    }
+    /* the objects' pieces, first piece on top (as OAM order) */
+    for (int g = 0; g < s_ly_ng; ++g) {
+        const LyGroup *G = &s_ly_g[g];
+        if (G->obj < 0) continue;
+        int ob = G->obj, ln = 120;
+        bool tall = s_snap_tall[ln];
+        uint16_t table = s_snap_table[ln];
+        int rows = tall ? 16 : 8;
+        for (int i = 0; i < npcs[ob]; ++i) {
+            const ObPiece *q = &pcs[ob][i];
+            uint8_t o[4] = { (uint8_t)q->y, q->tile, q->attr, 0 };
+            for (int r = 0; r < rows; ++r) {
+                int row = (q->attr & 0x80) ? rows - 1 - r : r;
+                uint16_t pattern = sprite_pattern(o, tall, table, row);
+                uint8_t lo = s_snap_chr[(pattern + (row & 7)) & 0x1FFF];
+                uint8_t hi = s_snap_chr[(pattern + (row & 7) + 8) & 0x1FFF];
+                if (!(lo | hi)) continue;
+                for (int cc = 0; cc < 8; ++cc) {
+                    int bit = (q->attr & 0x40) ? cc : 7 - cc;
+                    int v = ((lo >> bit) & 1) | (((hi >> bit) & 1) << 1);
+                    if (!v) continue;
+                    int X = q->x + cc - G->x0, Y = q->y + 1 + r - G->y0;
+                    if (X < 0 || Y < 0 || X >= LY_SPR_W || Y >= LY_SPR_H) continue;
+                    uint32_t *dst = &s_ly_spr[g][Y * LY_SPR_W + X];
+                    if (!*dst) *dst = ob_colour(ob, q->attr & 3, q->team, v) | 0xFF000000u;
+                }
+            }
+        }
     }
     s_ly_ok = true;
     return true;
@@ -1089,7 +1504,8 @@ static int ly_layers(CycLayer *L, int max, int k, int *pw, int *ph)
 {
     Crop c = s_crop;
     if (s_smooth) { c.top += s_margin; c.bottom += s_margin; }
-    int ow = (NES_W - c.left - c.right) * k, oh = (NES_H - c.top - c.bottom) * k;
+    int E = s_wide;                                     /* wide view: extra native px each side */
+    int ow = (NES_W + 2 * E - c.left - c.right) * k, oh = (NES_H - c.top - c.bottom) * k;
     if (ow <= 0 || oh <= 0 || 6 + s_ly_ng > max) return 0;   /* HUD x2, PF, again opaque, + groups */
     bool pf = s_smooth && s_top >= 0 && s_ly_pf_h > 0;
     double fx = 0, fy = 0, fx0 = 0;
@@ -1098,6 +1514,13 @@ static int ly_layers(CycLayer *L, int max, int k, int *pw, int *ph)
         fx0 = cam_shift(0);
         fy = s_smy.off - s_smy.vel * s_phase;
         fy = fy < -s_margin ? -s_margin : fy > s_margin ? s_margin : fy;
+    }
+    if (pf && E && s_ly_wide_on) {
+        /* wide view: never past the rink's ends (rink columns 0 .. RINK_MIRROR) */
+        double room = RINK_END - (NES_W + 2 * E);
+        double L = s_cam_draw - E - fx, L0 = s_cam_draw - E - fx0;
+        fx += L - (L < 0 ? 0 : L > room ? room : L);
+        fx0 += L0 - (L0 < 0 ? 0 : L0 > room ? room : L0);
     }
     bool glide = ly_glide();
     double sx = pf ? (glide ? fx : fx0) : 0, sy = pf ? fy : 0;
@@ -1113,21 +1536,21 @@ static int ly_layers(CycLayer *L, int max, int k, int *pw, int *ph)
                 if (!G->behind) continue;
                 n = ly_add(L, n, max, s_ly_spr[s_ly_draw[i]], G->x1 - G->x0, G->y1 - G->y0, LY_SPR_W,
                            LY_SLOT_SPR + s_ly_draw[i],
-                           (G->x0 + sx + G->gsx + (G->gex - G->gsx) * p - c.left) * k, (G->y0 + sy + G->gsy + (G->gey - G->gsy) * p - c.top) * k,
+                           (G->x0 + E + (G->fixed ? 0 : sx) + G->gsx + (G->gex - G->gsx) * p - c.left) * k, (G->y0 + (G->fixed ? 0 : sy) + G->gsy + (G->gey - G->gsy) * p - c.top) * k,
                            k, 0, 0, ow, oh, ow, oh);
             }
         }
         const uint32_t *hud = opaque ? s_ly_hud_op : s_ly_hud;
         unsigned hs = opaque ? LY_SLOT_HUD_OP : LY_SLOT_HUD;
         if (pf) {
-            n = ly_add(L, n, max, hud, NES_W, NES_H, NES_W, hs, -c.left * k, -c.top * k, k, 0, 0, ow, pf_y0, ow, oh);
-            n = ly_add(L, n, max, hud, NES_W, NES_H, NES_W, hs, -c.left * k, -c.top * k, k, 0, pf_y1, ow, oh - pf_y1, ow, oh);
-            n = ly_add(L, n, max, opaque ? s_ly_pf_op : s_ly_pf, LY_PF_W, s_ly_pf_h, LY_PF_W,
+            n = ly_add(L, n, max, hud, NES_W, NES_H, NES_W, hs, (E - c.left) * k, -c.top * k, k, 0, 0, ow, pf_y0, ow, oh);
+            n = ly_add(L, n, max, hud, NES_W, NES_H, NES_W, hs, (E - c.left) * k, -c.top * k, k, 0, pf_y1, ow, oh - pf_y1, ow, oh);
+            n = ly_add(L, n, max, opaque ? s_ly_pf_op : s_ly_pf, s_ly_pf_w, s_ly_pf_h, s_ly_pf_w,
                        opaque ? LY_SLOT_PF_OP : LY_SLOT_PF,
-                       (fx - LY_MX - c.left) * k, (s_top - s_ly_pf_m + fy - c.top) * k,
+                       (fx - s_ly_mx + E - c.left) * k, (s_top - s_ly_pf_m + fy - c.top) * k,
                        k, 0, pf_y0, ow, pf_y1 - pf_y0, ow, oh);
         } else {
-            n = ly_add(L, n, max, hud, NES_W, NES_H, NES_W, hs, -c.left * k, -c.top * k, k, 0, 0, ow, oh, ow, oh);
+            n = ly_add(L, n, max, hud, NES_W, NES_H, NES_W, hs, (E - c.left) * k, -c.top * k, k, 0, 0, ow, oh, ow, oh);
         }
     }
     for (int i = 0; i < s_ly_ng; ++i) {
@@ -1135,7 +1558,7 @@ static int ly_layers(CycLayer *L, int max, int k, int *pw, int *ph)
         if (G->behind) continue;
         n = ly_add(L, n, max, s_ly_spr[s_ly_draw[i]], G->x1 - G->x0, G->y1 - G->y0, LY_SPR_W,
                    LY_SLOT_SPR + s_ly_draw[i],
-                   (G->x0 + sx + G->gsx + (G->gex - G->gsx) * p - c.left) * k, (G->y0 + sy + G->gsy + (G->gey - G->gsy) * p - c.top) * k,
+                   (G->x0 + E + (G->fixed ? 0 : sx) + G->gsx + (G->gex - G->gsx) * p - c.left) * k, (G->y0 + (G->fixed ? 0 : sy) + G->gsy + (G->gey - G->gsy) * p - c.top) * k,
                    k, 0, 0, ow, oh, ow, oh);
     }
     *pw = ow;
@@ -1200,6 +1623,40 @@ static void ly_check(void)
     }
 }
 
+/* BOS_WIDE_SHOT=1 (testing, also headless): every 300 frames the frame's own
+ * picture composed from the layers on the CPU at scale 1 -> wide_<frame>.png. */
+static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int *height);
+static void ly_shot(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("BOS_WIDE_SHOT"); on = e && e[0] == '1'; }
+    if (!on || s_frame % 300) return;
+    CycLayer L[CYC_MAX_LAYERS];
+    int w = 0, h = 0, k_saved = s_scale;
+    s_scale = 1;
+    int n = present_layers(NULL, L, CYC_MAX_LAYERS, &w, &h);
+    s_scale = k_saved;
+    if (n <= 0 || w <= 0 || h <= 0 || w * h > (NES_W + 2 * WIDE_MAX) * NES_H) return;
+    static uint32_t img[(NES_W + 2 * WIDE_MAX) * NES_H];
+    for (int i = 0; i < w * h; ++i) img[i] = 0xFF000000u;
+    for (int i = 0; i < n; ++i) {
+        int xi = (int)lround(L[i].x), yi = (int)lround(L[i].y);
+        int cx = 0, cy = 0, cx1 = w, cy1 = h;
+        if (L[i].clip_w > 0) { cx = L[i].clip_x; cy = L[i].clip_y; cx1 = cx + L[i].clip_w; cy1 = cy + L[i].clip_h; }
+        for (int ty = 0; ty < L[i].height; ++ty)
+            for (int tx = 0; tx < L[i].width; ++tx) {
+                int X = xi + tx, Y = yi + ty;
+                if (X < cx || X >= cx1 || Y < cy || Y >= cy1) continue;
+                uint32_t p = L[i].pixels[ty * L[i].stride + tx];
+                if (p >> 24) img[Y * w + X] = p;
+            }
+    }
+    char path[64];
+    snprintf(path, sizeof path, "wide_%05ld.png", s_frame);
+    fprintf(stderr, "[bos wide] shot %ld mode %d: %d OAM sprites not claimed by an object\n", s_frame, s_mode_draw, s_ly_leftover);
+    cyc_write_png(path, img, w, h);
+}
+
 static const uint32_t *present(void *ctx, int *width, int *height);
 static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int *height)
 {
@@ -1214,7 +1671,7 @@ static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int 
         s_ly_built = s_prepared;
         s_ly_built_margin = s_margin;
         if (s_ck_on < 0) { const char *e = getenv("BOS_LAYER_CHECK"); s_ck_on = e && e[0] == '1'; }
-        if (s_ck_on && s_ly_ok && s_phase == 0 && s_frame % 60 == 0) ly_check();
+        if (s_ck_on && s_ly_ok && !s_wide && s_phase == 0 && s_frame % 60 == 0) ly_check();
     }
     int n = 0;
     if (s_ly_ok) n = ly_layers(layers, max, s_scale, width, height);
@@ -1223,9 +1680,10 @@ static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int 
     int w = 0, h = 0;
     const uint32_t *pic = present(ctx, &w, &h);
     if (!pic || w <= 0 || h <= 0 || max < 1) return 0;
+    int ex = s_wide * s_scale;                          /* wide view: the game's picture in the middle */
     layers[0] = (CycLayer){ .pixels = pic, .width = w, .height = h, .stride = w,
-                            .slot = LY_SLOT_SPR + LY_MAXG, .version = 0, .x = 0, .y = 0, .scale = 1 };
-    *width = w;
+                            .slot = LY_SLOT_SPR + LY_MAXG, .version = 0, .x = (float)ex, .y = 0, .scale = 1 };
+    *width = w + 2 * ex;
     *height = h;
     return 1;
 }
@@ -1266,6 +1724,7 @@ static void load_setting(void *ctx, const char *key, const char *value)
     else if (!strcmp(key, "CharGlide"))      s_glide = s_glide_saved = clampi(v, 0, GLIDE_MODES - 1);
     else if (!strcmp(key, "PresentScale"))   s_scale = s_scale_saved = clampi(v, 1, SCALE_MAX);
     else if (!strcmp(key, "PeriodMinutes") && period_ok(v)) s_period = s_period_saved = v;
+    else if (!strcmp(key, "WideView"))       s_wide = s_wide_saved = clampi(v, 0, WIDE_MAX);
     s_crop = s_crop_saved;
 }
 
@@ -1286,6 +1745,7 @@ static void save_settings(void *ctx, FILE *f)
     fprintf(f, "PresentRate = %d\n", s_rate_saved);
     fprintf(f, "PresentScale = %d\n", s_scale_saved);
     fprintf(f, "PeriodMinutes = %d\n", s_period_saved);
+    fprintf(f, "WideView = %d\n", s_wide_saved);
 }
 
 /* ---- period length (see the top of the file) ---- */
@@ -1317,6 +1777,7 @@ static void restart(void)
     bos_smooth_set_margin(&s_smy, s_margin, false);
     bos_smooth_reset(&s_smy);
     memset(&s_cam, 0, sizeof(s_cam));
+    wide_reset();
 }
 
 static void power_on(void *ctx)
@@ -1370,6 +1831,7 @@ static void frame_end(void *ctx)
     int oy = bos_smooth_frame(&s_smy, on, dy);
     flash_frame(on, dx, dy);
     glide_frame(on, dx, dy);
+    wide_frame();
     if (s_present_rate > 60) {
         /* In-between pictures may be drawn while the next frame runs on
          * another thread: take the snapshot now, while the machine is idle. */
@@ -1382,6 +1844,7 @@ static void frame_end(void *ctx)
         const uint8_t *ram = cyc_cpu_ram();
         if (ram) fwrite(ram, 1, 2048, s_ram_log);
     }
+    if (s_present_rate > 60) ly_shot();
     if (s_oam_log) {
         const uint8_t *oam = cyc_render_oam();
         fprintf(s_oam_log, "%ld", f);
@@ -1415,6 +1878,7 @@ static const CycHostOption s_options[] = {
     { "--char-glide",      true, "0|1|2: players glide off / smooth (1/60 s behind) / low lag (predicts)" },
     { "--present-rate",    true, "N: pictures per second, e.g. 120 or 240 (0: one per frame)" },
     { "--present-scale",   true, "K: picture scale 1-6 (default 4)" },
+    { "--wide",            true, "N: wide view, N more native px of rink each side (0 = the game's view, max 128)" },
     { "--period",          true, "5|10|15|20: period length in game minutes for this run (20: the game's)" },
 };
 
@@ -1462,6 +1926,7 @@ static bool option(void *ctx, const char *name, const char *value)
     if (!strcmp(name, "--flash-colour"))   return parse_int(value, 0, TINT_COUNT - 1, &s_tint);
     if (!strcmp(name, "--flash-soften"))   return parse_int(value, 0, SOFT_MODES - 1, &s_soft);
     if (!strcmp(name, "--present-scale"))  return parse_int(value, 1, SCALE_MAX, &s_scale);
+    if (!strcmp(name, "--wide"))           return parse_int(value, 0, WIDE_MAX, &s_wide);
     if (!strcmp(name, "--present-rate")) {
         if (!parse_int(value, 0, 1000, &s_present_rate)) return false;
         s_extras.present_rate = (unsigned)s_present_rate;

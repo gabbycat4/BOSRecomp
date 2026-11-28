@@ -152,3 +152,65 @@ build's generated C, gcc -O1), route_play.txt 18500 frames, new BOS option
   players ourselves: learn/decode sprite id -> pieces (metasprite) and pick a pose.
 NEXT (step B/C): find the metasprite table (what turns $0301 into OAM entries), how
   $0301 is chosen (facing + $04C6), full rink picture, then a "View" menu option.
+
+WIDE VIEW step B (sprite shapes and poses) = DONE offline (tools/wideview/pose.py, meta.py,
+dis6502.py = a small 6502 disassembler for the ROM).
+- Drawing: bank 0 $8001 builds OAM each frame; $807D walks objects in Y order (two
+  lists, order swapped every frame = the game's flicker rotation) and calls $81B2 with
+  A = sprite id $0300+n, $00 = flags $0336+n, $01 = screen y $0312+n, $02 = screen x
+  $0324+n (n = object+1). $81B2: pointer table bank 0 $8316 (2 bytes per id); data =
+  count, then (dy, tile, attr, dx) per piece; attr ^= flags (attr bit7 + bit2: own
+  palette, ^ flags&$60 only); flags bit $40 mirrors dx -> -dx-8; pieces off 0..255 are
+  dropped. Python copy (meta.py) = the game's OAM of the NEXT frame: 92% of objects
+  every piece, 1.4% none.
+- Pose: bank 7 $DE1E runs for EVERY object every frame: $0301 = f(action $049F,
+  direction $038E, anim step $041D) via tables $DF39 / $DF79 / $E02D-$E030 / $E048;
+  then $E095 clears $0301 for off-screen objects. Recomputed from RAM (pose.py):
+  skaters 93.3% = the game's; misses = special poses set elsewhere (faceoff stance
+  id 60, ids 59/82/83/96/97). Goalies (10/11) and the puck (12) are set elsewhere:
+  use their last on-screen id. (Exact alternative: a cyc_hooks site at $E0AF.)
+- Team palette: $E053 sets $0337 bits 0-1 (object parity = team, 3 = controlled flash).
+STEP C plan: (1) a full rink background, absolute rink X from $41:$40 (VRAM holds only
+  the trailing side beyond the screen): keep every column ever seen (s_world) in a rink
+  memory, unseen columns from the mirrored side (or decode the ROM's column stream);
+  (2) off-screen objects drawn with the $81B2 copy at X - cam, gliding from their RAM
+  positions; (3) wider picture (256 + 2E native px) in the layers; (4) View menu option.
+
+WIDE VIEW step C, first half (bos_extras.c "Wide view" section; --wide N / [Game] WideView):
+- Picture 256 + 2N native px; layers shifted by N. On the rink ($30 mode 3, 5-8, whole
+  screen one playfield, camera in range) every object 0..15 is drawn from its table with
+  ob_pieces (= $81B2) - the game's id when it has one, else the recomputed pose (skaters)
+  or the last id (goalies/puck) - and glides by its own rink movement (gl_even per
+  object). OAM pieces equal to an object's own are dropped (wide_mark_oam); the rest
+  (the clock) stays OAM.
+- Rink memory s_rink (absolute column = previous frame's $41:$40 + screen column, row =
+  the line's world Y), learned from the drawn background in modes 5-8; unseen columns
+  mirrored (831 - X: the rink is exactly symmetric about 415.5); saved every 10 s to
+  ~/.local/share/BOSRecomp/rink.bin and loaded at start. The view stops at the rink's
+  ends (0 .. 824). Off-rink screens: black sides.
+- The clock (palette 3 tiles $E0-$FF/$00, y < 40) is screen-fixed now in BOTH views
+  (it used to drift with the eased camera).
+- Tested headless (tools/wideview/Makefile builds a headless copy in the Cowork shell):
+  BOS_WIDE_SHOT=1 writes wide_<frame>.png every 300 frames, BOS_RINK_DUMP=1 the rink
+  memory. Pictures looked right in play, faceoffs, the goal ends, intro (cached rink).
+  Known: off-screen players at a faceoff show a skating pose (not the crouch).
+
+Wide view, user test 1 ("almost perfect"): (a) puck/referee blurry, (b) the between-goals
+scoreboard (mode 9) showed NES garbage (raw VRAM text) at the sides, (c) the crowd at the
+top didn't reach the sides at the first faceoff (rink memory still fresh).
+Fixes: (a) OAM attribute bits 2-4 don't exist in the PPU: the game writes attr 6 for some
+  referee/puck pieces, OAM holds 2, so wide_mark_oam never matched them and they were
+  drawn twice (OAM glide + object glide). ob_pieces masks attr & 0xE3. Headless check:
+  0 unclaimed OAM sprites in every sampled frame (modes 3, 5-9).
+  (b) mode 9 uses the rink memory for its sides (not learned, no object drawing).
+  (c) unseen rink pixels: mirror, then the same row 16..96 px away (crowd pattern).
+
+Wide view, user test 2: fight screen showed NES garbage at the sides; grey top corners at
+the centre faceoff. Causes: off-rink wide view still used raw VRAM (s_world) within 128 px;
+the rink memory learned the top/bottom 8 overscan lines, where a vertically scrolling game
+repaints rows (junk bars over the crowd). The "same row 16-96 px away" fallback copied blue
+lines sideways on a fresh memory: removed (mirror only). Fixes: off-rink wide = black
+outside 0..255; learn lines 8..231 only; cache tag BOSRINK2 (old caches ignored).
+Full clean rink from a headless match -> rink_seed.bin (git-ignored, ROM-derived art) for
+~/.local/share/BOSRecomp/rink.bin. Later for releases: decode the rink from the ROM's
+column stream instead of learning it.
