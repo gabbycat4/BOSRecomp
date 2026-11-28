@@ -232,3 +232,13 @@ Its own variables (bank 7 $E71B): X $97:$96, Y $99, in play while $91 != 0. Obje
 positions (glide, and the puck is drawn off screen while in play, with its last id).
 Flicker log after: no JUMPED lines for 0/14/15; their VANISHED lines are the game
 clearing them (game id 0).
+
+View option: menu Picture -> View: Normal (the game's) / Wide (+64) / Wider (+96), saved as
+[Game] WideView (needs No sprite flicker). --wide N still works for any 0-128.
+"Stutter right at the start, centre ice": BOS_MOTION_TRACE (per picture view + object
+positions, headless too) shows smooth motion after both faceoffs (camera speed never
+jumps; only the puck on shots). Rink saves: none with a full cache (2.3 ms if any).
+Likely cause = the engine re-creating layer textures each time a slot grew (sprite groups
+change size every frame), which happens mostly early in a session. Engine fix: texture
+sizes a power of two >= 256 (layer_dim), count printed at exit ("layer textures created").
+To confirm: CYC_PACING_LOG at the start of a session.

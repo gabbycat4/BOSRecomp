@@ -1207,7 +1207,10 @@ static void rink_learn(void)
             s_rink_st[wy * RINK_W + X] = s_snap_bgop[y * NES_W + x] ? 2 : 1;
         }
     }
-    if (s_rink_new && s_frame % 600 == 0) { rink_save(); s_rink_new = 0; }
+    if (s_rink_new && s_frame % 600 == 0) {
+        if (getenv("BOS_RINK_SAVE_LOG")) fprintf(stderr, "[bos wide] frame %ld: saving the rink (%ld new pixels)\n", s_frame, s_rink_new);
+        rink_save(); s_rink_new = 0;
+    }
     static int dump = -1;
     if (dump < 0) { const char *e = getenv("BOS_RINK_DUMP"); dump = e && e[0] == '1'; }
     if (dump && s_frame % 600 == 0) {
@@ -1918,6 +1921,32 @@ static void frame_end(void *ctx)
         if (ram) fwrite(ram, 1, 2048, s_ram_log);
     }
     if (s_present_rate > 60) ly_shot();
+    /* BOS_MOTION_TRACE=FILE (testing, headless too): for each of the frame's
+     * pictures, the view's left rink column and every drawn object's rink x/y. */
+    static FILE *mt;
+    static int mt_on = -1;
+    if (mt_on < 0) { const char *e = getenv("BOS_MOTION_TRACE"); mt_on = e && *e; if (mt_on) mt = fopen(e, "w"); }
+    if (mt && s_present_rate > 60) {
+        CycLayer L[CYC_MAX_LAYERS];
+        int w, h;
+        present_layers(NULL, L, CYC_MAX_LAYERS, &w, &h);       /* builds the frame */
+        for (int q = 0; q < 4; ++q) {
+            double ph = q / 4.0, fx = s_top >= 0 && s_smooth ? cam_shift(ph) : 0;
+            if (s_wide && s_ly_wide_on) {
+                double room = RINK_END - (NES_W + 2 * s_wide), Lv = s_cam_draw - s_wide - fx;
+                fx += Lv - (Lv < 0 ? 0 : Lv > room ? room : Lv);
+            }
+            fprintf(mt, "%ld %.2f %d %.3f", s_frame, ph, s_mode_draw, s_cam_draw - s_wide - fx);
+            for (int g = 0; g < s_ly_ng; ++g) {
+                const LyGroup *G = &s_ly_g[g];
+                if (G->obj < 0) continue;
+                const BosObj *b = &s_ob_draw[G->obj];
+                fprintf(mt, " %d:%.3f,%.3f", G->obj, b->X + G->gsx + (G->gex - G->gsx) * ph, b->Y + G->gsy + (G->gey - G->gsy) * ph);
+            }
+            fputc('\n', mt);
+        }
+        s_phase = 0;
+    }
     if (s_fk_log && s_present_rate > 60) {         /* headless: build the layers every frame to check them */
         CycLayer L[CYC_MAX_LAYERS];
         int w, h;
@@ -2038,6 +2067,8 @@ static const char *const CROP_CHOICES[] = { "Off", "Standard", "More", "Custom (
 static const Crop CROP_PRESETS[] = { { 0, 0, 0, 0 }, { 8, 8, 8, 8 }, { 12, 12, 12, 12 } };
 static const char *const PERIOD_CHOICES[] = { "5:00 (40 s)", "10:00 (1:20)", "15:00 (2:00)", "20:00 (2:40, the game's)" };
 static const int PERIOD_VALUES[] = { 5, 10, 15, 20 };
+static const char *const VIEW_CHOICES[] = { "Normal (the game's)", "Wide", "Wider" };
+static const int VIEW_VALUES[] = { 0, 64, 96 };
 
 static const RecompRuntimeUiItem s_menu[] = {
     { "bos.smooth", "Smooth motion", "Smooth camera",
@@ -2071,6 +2102,11 @@ static const RecompRuntimeUiItem s_menu[] = {
       "How long each period lasts on the game's clock (real time in brackets: the clock runs fast). "
       "Starts with the next period. This one changes the game itself, not just the picture.",
       RECOMP_RUNTIME_UI_CHOICE, 0, 3, 1, PERIOD_CHOICES, 4, PERIOD_VALUES },
+    { "bos.view", "Picture", "View",
+      "Shows more of the rink to the left and right, with every player and the puck drawn, "
+      "including the ones the NES leaves off its screen. Wide: 64 more pixels each side (half as wide again). "
+      "Wider: 96 each side. The rink fills in as you play and is remembered. Needs No sprite flicker.",
+      RECOMP_RUNTIME_UI_CHOICE, 0, 2, 1, VIEW_CHOICES, 3, VIEW_VALUES },
     { "bos.crop", "Picture", "Edge crop",
       "Hides the screen edges where the NES draws scrolling garbage. Standard: 8 pixels.",
       RECOMP_RUNTIME_UI_CHOICE, 0, 3, 1, CROP_CHOICES, 4, NULL },
@@ -2103,6 +2139,10 @@ static int menu_get(void *ctx, const RecompRuntimeUiItem *it, int *out)
     else if (key_is(it, "bos.tint")) *out = s_tint;
     else if (key_is(it, "bos.crop")) *out = crop_preset();
     else if (key_is(it, "bos.period")) *out = s_period;
+    else if (key_is(it, "bos.view")) {
+        *out = 0;
+        for (int i = 0; i < 3; ++i) if (VIEW_VALUES[i] == s_wide) *out = VIEW_VALUES[i];
+    }
     else return 0;
     return 1;
 }
@@ -2124,6 +2164,11 @@ static int menu_set(void *ctx, const RecompRuntimeUiItem *it, int v)
         if (!period_ok(v)) return 0;
         s_period = s_period_saved = v;
     }
+    else if (key_is(it, "bos.view")) {
+        if (v != 0 && v != 64 && v != 96) return 0;
+        s_wide = s_wide_saved = v;
+        s_prepared = -1;
+    }
     else if (key_is(it, "bos.crop")) {
         if (v < 0 || v > 2) return 0;              /* Custom: edit config.ini */
         s_crop = s_crop_saved = CROP_PRESETS[v];
@@ -2136,6 +2181,7 @@ static int menu_enabled(void *ctx, const RecompRuntimeUiItem *it)
 {
     (void)ctx;
     if (key_is(it, "bos.order")) return s_unlimit;
+    if (key_is(it, "bos.view")) return s_unlimit;
     if (key_is(it, "bos.glide")) return s_present_rate > 60;
     if (key_is(it, "bos.tint")) return s_soft != SOFT_OFF && s_soft != SOFT_NONE;
     return 1;
