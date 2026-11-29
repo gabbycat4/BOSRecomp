@@ -1013,6 +1013,7 @@ static BosObj   s_ob_now[OB_N], s_ob_draw[OB_N];
 static bool     s_ob_have_now, s_ob_have_draw;
 static int      s_cam_now, s_cam_draw, s_camy_now, s_camy_draw, s_mode_now, s_mode_draw;
 static bool     s_ly_wide_on;
+enum { LY_STALE_OAM = 12 };                        /* this many unclaimed NES sprites: OAM out of step */
 static int      s_ly_leftover;                    /* test: OAM sprites not claimed by an object (not the clock) */
 /* BOS_FLICKER_LOG=FILE: what each frame drew, compared with the frame before:
  * objects that vanish or come back, objects whose drawn position does not
@@ -1177,21 +1178,26 @@ static void wide_frame(void)
 /* The rink memory: the frame's own background (columns 8..255, as drawn) at
  * its absolute rink position. Only on the rink (camera in range, the whole
  * screen one scrolling playfield). */
-/* $30 is the game's mode: 0 title, 1-2 menus, 3 team intro, then per faceoff
- * 5, 6, 7 (play), 8, 9 (the scoreboard between goals: drawn as background,
- * never learned), 19 the end. */
+/* $30 is the game's mode: 0 title, 1 menus, 2 the teams skate out of the
+ * tunnel (camera scrolls down from Y 0), 3 team intro, 4 one frame before a
+ * faceoff, then per faceoff 5, 6, 7 (play), 8, 9 (the scoreboard between
+ * goals: drawn as background, never learned); at a period's end 10 (camera
+ * back to centre ice), 11 (empty rink, then the period score panel), 12
+ * (players skate back in); 19 the end. Wide view covers 2..12 so the picture
+ * never drops back to the narrow one between periods or at the start. */
 static bool wide_on_rink(void)
 {
-    bool mode = s_mode_draw == 3 || (s_mode_draw >= 5 && s_mode_draw <= 9);
+    bool mode = s_mode_draw >= 2 && s_mode_draw <= 12;
     return mode && s_ob_have_draw && s_top == 0 && s_bot == NES_H && s_cam_draw <= RINK_W - NES_W && s_camy_draw < 64;
 }
 /* Mode 9 (the scoreboard between goals) sits at centre ice: its sides come
  * from the rink memory, but it is never learned and has no players. */
-static bool wide_objects(void) { return wide_on_rink() && s_mode_draw != 9; }
+/* Mode 11 (the period score panel) likewise: the players are off the ice. */
+static bool wide_objects(void) { return wide_on_rink() && s_mode_draw != 9 && s_mode_draw != 11; }
 
 static void rink_learn(void)
 {
-    if (!s_wide || !wide_on_rink() || s_mode_draw == 3 || s_mode_draw == 9) return;   /* not the intro or the scoreboard */
+    if (!s_wide || !wide_on_rink() || s_mode_draw < 5 || s_mode_draw > 8) return;   /* only in play: not the intro, tunnel or score screens */
     if (!s_rink_loaded) rink_load();
     for (int y = 8; y < NES_H - 8; ++y) {     /* not the overscan lines: the game repaints rows there while scrolling */
         int wy = s_snap_wy[y];
@@ -1308,7 +1314,11 @@ static bool ob_place(int n, uint8_t *id, uint8_t *flags, int *sx, int *sy)
     if (b->pos) {
         *sx = b->X - s_cam_draw;
         *sy = (b->Y - s_camy_draw) & 0xFF;
-        if (!i) {                                   /* off the NES screen */
+        if (!i) {                                   /* no id from the game */
+            /* Well inside the NES screen, an object without an id is one the
+             * game draws its own way or hides (the referee's puck-drop pose
+             * at a faceoff): drawing its last pose too showed it twice. */
+            if (*sx >= 8 && *sx <= NES_W - 8) return false;
             if (n >= 1 && n <= 10) {
                 i = ob_pose(b);
                 f = (uint8_t)((f & ~3) | ((n - 1) & 1));            /* team colours off screen */
@@ -1382,12 +1392,25 @@ static bool ly_build(void)
     s_ly_nbehind = 0;
     s_ly_leftover = 0;
     bool wobj = wide && wide_objects();
-    if (wobj) wide_mark_oam();
+    bool stale = false;
+    if (wobj) {
+        wide_mark_oam();
+        /* A frame whose NES sprites and object table are out of step (a busy
+         * frame: dozens of sprites match no object) would show every player
+         * twice for 1/60 s. Then the objects alone are drawn (and the clock). */
+        int left = 0;
+        for (int sl = 0; sl < 64; ++sl) {
+            const uint8_t *o = s_snap_oam + sl * 4;
+            if (o[0] < 0xEF && !s_ob_oam_used[sl] && !((o[2] & 3) == 3 && o[0] < 40)) left++;
+        }
+        stale = left >= LY_STALE_OAM;
+    }
     for (int i = 0; i < s_nslots; ++i) {
         int slot = s_slots[i], x0, y0, rows;
         bool behind;
         gof[i] = -1;
         if (wobj && s_ob_oam_used[slot]) continue;              /* drawn with its object */
+        if (stale && !((s_snap_oam[slot * 4 + 2] & 3) == 3 && s_snap_oam[slot * 4] < 40)) continue;
         if (!ly_sprite(slot, &x0, &y0, &rows, &behind)) continue;
         if (wobj && !((s_snap_oam[slot * 4 + 2] & 3) == 3 && s_snap_oam[slot * 4] < 40)) s_ly_leftover++;
         /* the clock: palette 3 digits ($E0-$FF, or $00) near the top of the screen */
@@ -1662,13 +1685,14 @@ static void ly_check(void)
 }
 
 /* BOS_WIDE_SHOT=1 (testing, also headless): every 300 frames the frame's own
- * picture composed from the layers on the CPU at scale 1 -> wide_<frame>.png. */
+ * picture composed from the layers on the CPU at scale 1 -> wide_<frame>.png
+ * (BOS_WIDE_SHOT=N, N > 1: every N frames). */
 static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int *height);
 static void ly_shot(void)
 {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("BOS_WIDE_SHOT"); on = e && e[0] == '1'; }
-    if (!on || s_frame % 300) return;
+    static int every = -1;                  /* BOS_WIDE_SHOT=1: every 300 frames; =N (N > 1): every N */
+    if (every < 0) { const char *e = getenv("BOS_WIDE_SHOT"); int v = e ? atoi(e) : 0; every = v == 1 ? 300 : v > 1 ? v : 0; }
+    if (!every || s_frame % every) return;
     CycLayer L[CYC_MAX_LAYERS];
     int w = 0, h = 0, k_saved = s_scale;
     s_scale = 1;
@@ -1708,6 +1732,21 @@ static void fl_frame(bool fallback)
                     F->wide ? "ON" : "OFF", s_mode_draw, s_top, s_bot, s_cam_draw, s_camy_draw);
         if (F->fallback)
             fprintf(s_fk_log, "%ld FELL BACK to the CPU picture (%d sprite groups, mode %d)\n", s_frame, s_ly_ng, s_mode_draw);
+        /* NES sprites no object claimed (not the clock): drawn from OAM as well,
+         * so if they belong to an object it shows twice (a double image). */
+        static int left_prev;
+        int left = F->wide ? s_ly_leftover : 0;
+        if (left != left_prev) {
+            fprintf(s_fk_log, "%ld %d OAM sprites not claimed (mode %d)", s_frame, left, s_mode_draw);
+            for (int sl = 0, shown = 0; F->wide && sl < 64 && shown < 12; ++sl) {
+                const uint8_t *o = s_snap_oam + sl * 4;
+                if (o[0] >= 0xEF || s_ob_oam_used[sl] || ((o[2] & 3) == 3 && o[0] < 40)) continue;
+                fprintf(s_fk_log, " [y%d t%02X a%02X x%d]", o[0], o[1], o[2], o[3]);
+                shown++;
+            }
+            fputc('\n', s_fk_log);
+            left_prev = left;
+        }
         for (int n = 0; n < OB_N && F->wide && P->wide; ++n) {
             FlRec *a = &s_fk_prev[n], *b = &s_fk_now[n];
             const BosObj *o = &s_ob_draw[n];

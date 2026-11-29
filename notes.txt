@@ -250,3 +250,21 @@ refit_window() on a layered picture size change (engine commit after 652306c).
 Session end: last screenshot = WideView 64 with NoSpriteLimit 0 (layers refused -> narrow CPU
 picture inside the wide frame). Wide view no longer needs No sprite flicker. config.ini set to
 NoSpriteLimit 1, PresentRate 240. HANDOFF.txt written for next time.
+
+Nov 28 evening (user report: not 240 any more, ref doubles/shakes, narrow at start and between periods):
+- Not 240: config.ini had PresentRate = 180 again (every session tonight started at 180). Set back
+  to 240. No code had changed since last night. User could not change it in the menu: unexplained,
+  asked what they see. (Close the game before editing config.ini: it writes its settings on exit.)
+- Narrow at the start / between periods: wide view only covered modes 3, 5-9. The pre-game skate-out
+  is mode 2 (camera Y 0 -> 32), a period's end is 10 (camera back to centre), 11 (empty rink, then
+  the period score panel), 12 (players skate back in). wide_on_rink() now covers 2..12; objects are
+  not drawn in 9 and 11 (score panels); the rink is learned only in 5-8.
+- Ref "double image, shakes": flicker log now reports NES sprites no object claimed (drawn twice).
+  In busy play, single frames had 40-54 unclaimed sprites (OAM and object table out of step) = every
+  player near the action drawn twice for 1/60 s. Fix: >= 12 unclaimed (LY_STALE_OAM) -> draw the
+  objects only (and the clock). Also ob_place: an object with no game id well inside the NES screen
+  is not drawn from its last pose (the game draws/hides it itself). Route: 0 JUMPED, 0 fallbacks,
+  VANISHED lines unchanged. The 4 sprites at faceoffs (tiles 76/78/7A, pal 3) are the ref's raised
+  arm with the puck: drawn once from OAM, correct.
+- BOS_WIDE_SHOT=N (N > 1) = a wide shot every N frames. Headless Makefile: the old session path is
+  baked in (sed it to $HOME of the current shell).
