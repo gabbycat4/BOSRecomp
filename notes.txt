@@ -281,3 +281,24 @@ reads gamecontrollerdb.txt beside the program if present, and gives any still-un
 generic layout (logged "[cyc input] no layout known for ..."); JOYDEVICEADDED now reopens the pads too.
 The launcher (recomp-ui, upstream submodule) still lists mapped pads only. Waiting for the user's log line
 to make an exact layout if the generic button order is wrong.
+- Camera jerky near either end of the rink (user screenshot at the left wall): in wide view the picture
+  was clamped to the rink's ends AFTER the eased camera, so it hit the end at 4-7 px/frame and stopped in
+  one picture (and left it at full speed). Now cam_frame() clamps the spring's target (the averaged game
+  camera) to wide_cam_range() (view inside rink columns 0..824), so it eases in and out like any stop.
+  Motion trace, whole route (tools: BOS_MOTION_TRACE + an.py): biggest picture-to-picture speed change
+  18.1 -> 0.69 px/frame^2, changes > 1: 43 -> 0, p99.9 2.22 -> 0.51. 0 JUMPED, 0 fallbacks.
+- End of a tied game narrow (user screenshot: winners celebrating at the right goal). Found from the user's
+  replay checkpoints (--load-state diagnostics/...cycreplay.state; --frames counts from the session
+  start): mode 13 = shootout, 14 = winners celebrate + black wipe (rows close from top and bottom) +
+  grey fade, 15 = the TITLE screen with $30 still 15. Wide view now covers 2..14 (never 15).
+  Sides follow palette changes (rink_colour: remembered colour -> its entry in the in-play background
+  palette s_rink_pal -> that entry's current colour), and a NES line that is all black blanks its sides
+  (the wipe). Route regression: motion, wide on/off, 0 jumps/fallbacks all unchanged.
+- Title screen with rink at its sides (user screenshot, fresh start): the title loop reuses $30 = 0..5
+  (the title with its cursor IS mode 5). $18 is the top state: 5 throughout a match (play, breaks,
+  shootout, celebration), 0-2 the title loop, 3-4 menus, 6 one frame after a match. wide_on_rink()
+  and wide_cam_range() now need $18 = 5 (this is also how the title once got into rink.bin).
+- "Can't press Start on the PS4 pad": likely the new generic layout. The user's pad (GUID ...cc09...)
+  is not the one in config.ini (...c405...), so player 1 takes the first free controller; a non-pad
+  device given the generic layout could come first. Engine: generic layouts only for 6+ buttons with a
+  hat or 2+ axes and no keyboard/mouse/motion/touchpad/headset name, and listed AFTER known controllers.

@@ -656,6 +656,7 @@ typedef struct {
 } CamFollow;
 static CamFollow s_cam;
 
+static bool wide_cam_range(int *lo, int *hi, int *cam_abs);
 static void cam_frame(bool on, int dx)
 {
     CamFollow *c = &s_cam;
@@ -667,7 +668,18 @@ static void cam_frame(bool on, int dx)
     int level = clampi(s_smooth, 1, 3), N = CAM_N[level];
     double w = 1.0 / CAM_T[level], h = 1.0 / CAM_SUB;
     c->cam += dx;
-    c->hist[c->head] = c->cam;
+    /* Wide view: the picture stops at the rink's ends. Clamping it there after
+     * the spring stopped it dead (4-5 px a frame to 0 in one picture, and back
+     * out at full speed). Instead the camera the spring eases toward stops
+     * short of the ends, so it slows into them like any other stop. */
+    double h_cam = c->cam;
+    int lo, hi, abs_cam;
+    if (wide_cam_range(&lo, &hi, &abs_cam)) {
+        double base = abs_cam - c->cam;            /* this frame's absolute camera minus c->cam */
+        if (h_cam + base < lo) h_cam = lo - base;
+        if (h_cam + base > hi) h_cam = hi - base;
+    }
+    c->hist[c->head] = h_cam;
     c->head = (c->head + 1) % CAM_HIST;
     if (c->n < CAM_HIST) c->n++;
     int m = c->n < N ? c->n : N;
@@ -1012,6 +1024,7 @@ static int      s_wide_saved = 0, s_wide = 0;
 static BosObj   s_ob_now[OB_N], s_ob_draw[OB_N];
 static bool     s_ob_have_now, s_ob_have_draw;
 static int      s_cam_now, s_cam_draw, s_camy_now, s_camy_draw, s_mode_now, s_mode_draw;
+static int      s_state_now, s_state_draw;           /* $18: 5 while a match is on (0-2 the title loop, 3-4 menus) */
 static bool     s_ly_wide_on;
 enum { LY_STALE_OAM = 12 };                        /* this many unclaimed NES sprites: OAM out of step */
 static int      s_ly_leftover;                    /* test: OAM sprites not claimed by an object (not the clock) */
@@ -1053,7 +1066,7 @@ static void wide_reset(void)
 /* The rink memory is kept between runs, so the whole rink is known from the
  * first faceoff once it has been seen in any game:
  * $XDG_DATA_HOME (else ~/.local/share)/BOSRecomp/rink.bin. */
-enum { RINK_ROWS_SAVED = 320 };
+enum { RINK_ROWS_SAVED = 320, RINK_CHECK_MIN = 4000 };
 static bool rink_path(char *out, size_t n)
 {
     const char *x = getenv("XDG_DATA_HOME"), *h = getenv("HOME");
@@ -1128,6 +1141,8 @@ static void wide_frame(void)
     s_cam_draw = s_cam_now;
     s_camy_draw = s_camy_now;
     s_mode_draw = s_mode_now;
+    s_state_draw = s_state_now;
+    s_state_now = r[0x18];
     s_cam_now = r[0x40] | r[0x41] << 8;
     s_camy_now = r[0x42];
     s_mode_now = r[0x30];
@@ -1183,22 +1198,68 @@ static void wide_frame(void)
  * faceoff, then per faceoff 5, 6, 7 (play), 8, 9 (the scoreboard between
  * goals: drawn as background, never learned); at a period's end 10 (camera
  * back to centre ice), 11 (empty rink, then the period score panel), 12
- * (players skate back in); 19 the end. Wide view covers 2..12 so the picture
- * never drops back to the narrow one between periods or at the start. */
+ * (players skate back in); a tie ends in 13 (the shootout), 14 (the winners
+ * celebrate, then the colours fade out), 15 (the title screen, with $30 still
+ * 15: never wide); 19 the end. The title loop reuses modes 0-5 with $18 = 0-2
+ * ($18 = 5 throughout a match). Wide view covers 2..14 while $18 = 5 so the picture never
+ * drops back to the narrow one between periods, at the start or at the end. */
 static bool wide_on_rink(void)
 {
-    bool mode = s_mode_draw >= 2 && s_mode_draw <= 12;
+    /* $30 alone is not enough: the title screen waits in mode 5 too ($18 = 0/1). */
+    bool mode = s_state_draw == 5 && s_mode_draw >= 2 && s_mode_draw <= 14;
     return mode && s_ob_have_draw && s_top == 0 && s_bot == NES_H && s_cam_draw <= RINK_W - NES_W && s_camy_draw < 64;
 }
 /* Mode 9 (the scoreboard between goals) sits at centre ice: its sides come
  * from the rink memory, but it is never learned and has no players. */
+/* Where the game's camera may go for the wide picture to stay on the rink
+ * (columns 0 .. RINK_END): the eased camera's target is kept inside. Uses the
+ * camera this frame drew with (s_cam_now, before wide_frame() moves it on). */
+static bool wide_cam_range(int *lo, int *hi, int *cam_abs)
+{
+    if (s_wide <= 0 || !s_ob_have_now || s_state_now != 5 || s_mode_now < 2 || s_mode_now > 14 || s_cam_now > RINK_W - NES_W)
+        return false;
+    *lo = s_wide;
+    *hi = RINK_END - NES_W - s_wide;
+    *cam_abs = s_cam_now;
+    return true;
+}
 /* Mode 11 (the period score panel) likewise: the players are off the ice. */
 static bool wide_objects(void) { return wide_on_rink() && s_mode_draw != 9 && s_mode_draw != 11; }
 
+static uint32_t s_rink_pal[16];                   /* the background palette in play (rink_colour) */
+static bool     s_rink_pal_ok;
 static void rink_learn(void)
 {
+    if (!s_rink_pal_ok && s_wide && wide_on_rink() &&
+        ((s_mode_draw >= 5 && s_mode_draw <= 8) || s_mode_draw == 13)) {
+        for (int j = 0; j < 16; ++j) s_rink_pal[j] = s_snap_col[j];
+        s_rink_pal_ok = true;
+    }
     if (!s_wide || !wide_on_rink() || s_mode_draw < 5 || s_mode_draw > 8) return;   /* only in play: not the intro, tunnel or score screens */
     if (!s_rink_loaded) rink_load();
+    /* A frame that is not the rink (the title screen once got learned while
+     * $30 still said "in play", and stayed in rink.bin): if a quarter or more
+     * of the pixels already known differ, learn nothing from this frame. */
+    long known = 0, differ = 0;
+    for (int y = 8; y < NES_H - 8; ++y) {
+        int wy = s_snap_wy[y];
+        if (wy < 0 || wy >= RINK_H) continue;
+        int d = (s_snap_sx[y] - s_cam_draw) & (SCROLL_W - 1);
+        if (d >= SCROLL_W / 2) d -= SCROLL_W;
+        int A = s_cam_draw + d;
+        for (int x = 8; x < NES_W; ++x) {
+            int X = A + x;
+            if (X < 0 || X >= RINK_W || !s_rink_st[wy * RINK_W + X]) continue;
+            known++;
+            if ((s_rink[wy * RINK_W + X] & 0xFFFFFFu) != (s_bg[y * NES_W + x] & 0xFFFFFFu)) differ++;
+        }
+    }
+    if (getenv("BOS_RINK_CHECK_LOG") && s_frame % 120 == 0) fprintf(stderr, "[rink check] %ld cam %d known %ld differ %ld\n", s_frame, s_cam_draw, known, differ);
+    if (known >= RINK_CHECK_MIN && differ * 4 >= known) {
+        if (s_fk_log) fprintf(s_fk_log, "%ld rink NOT learned: %ld of %ld known pixels differ (mode %d)\n",
+                              s_frame, differ, known, s_mode_draw);
+        return;
+    }
     for (int y = 8; y < NES_H - 8; ++y) {     /* not the overscan lines: the game repaints rows there while scrolling */
         int wy = s_snap_wy[y];
         if (wy < 0 || wy >= RINK_H) continue;
@@ -1226,18 +1287,30 @@ static void rink_learn(void)
     }
 }
 
+/* The rink memory holds colours as the background palette has them in play
+ * (s_rink_pal). When the game changes that palette (the fade at the end of a
+ * match), the sides follow: a remembered colour is drawn as the current
+ * colour of the palette entry it came from. */
+static uint32_t rink_colour(uint32_t c)
+{
+    if (!s_rink_pal_ok) return c;
+    for (int j = 0; j < 16; ++j)
+        if ((s_rink_pal[j] & 0xFFFFFFu) == (c & 0xFFFFFFu)) return s_snap_col[j] | 0xFF000000u;
+    return c;
+}
+
 /* The rink at world row wy, absolute column X: seen, else mirrored, else the backdrop. */
 static uint32_t rink_px(int wy, int X, uint8_t *opaque)
 {
     if (wy >= 0 && wy < RINK_H) {
         if (X >= 0 && X < RINK_W && s_rink_st[wy * RINK_W + X]) {
             *opaque = s_rink_st[wy * RINK_W + X] == 2;
-            return s_rink[wy * RINK_W + X];
+            return rink_colour(s_rink[wy * RINK_W + X]);
         }
         int M = RINK_MIRROR - X;
         if (M >= 0 && M < RINK_W && s_rink_st[wy * RINK_W + M]) {
             *opaque = s_rink_st[wy * RINK_W + M] == 2;
-            return s_rink[wy * RINK_W + M];
+            return rink_colour(s_rink[wy * RINK_W + M]);
         }
     }
     *opaque = 0;
@@ -1372,11 +1445,16 @@ static bool ly_build(void)
             int dA = (wx0 - s_cam_draw) & (SCROLL_W - 1);
             if (dA >= SCROLL_W / 2) dA -= SCROLL_W;
             int A = s_cam_draw + dA;                            /* the line's absolute rink column 0 */
+            /* A line the game blanked (the black wipe at the end of a match
+             * closes from the top and bottom): its wide sides are black too. */
+            bool blank = wide;
+            for (int x = 8; blank && x < NES_W; ++x) if (bg[x] & 0xFFFFFFu) blank = false;
             uint32_t *full = s_ly_pf + ty * s_ly_pf_w, *opq = s_ly_pf_op + ty * s_ly_pf_w;
             for (int tx = 0; tx < s_ly_pf_w; ++tx) {
                 int bx = tx - s_ly_mx;
                 uint32_t px; uint8_t o;
                 if (bx >= 0 && bx < NES_W) { px = bg[bx]; o = op[bx]; }
+                else if (blank) { px = 0xFF000000u; o = 0; }
                 else if (wide) px = rink_px(s_snap_wy[by], A + bx, &o);
                 else if (s_wide) { px = 0xFF000000u; o = 0; }   /* wide view off the rink (fights, menus): black sides */
                 else { int wx = (wx0 + bx) & (SCROLL_W - 1); px = wrow[wx]; o = wop[wx]; }
