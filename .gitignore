@@ -12,3 +12,5 @@ bos_cyc*.c
 bos_cyc_views.txt
 _to_delete/
 rink_seed.bin
+!packaging/linux/bosrecomp.png
+*.AppImage

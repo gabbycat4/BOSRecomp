@@ -1020,7 +1020,7 @@ typedef struct {
     bool active;                 /* n = 0, the puck: in play ($91), so drawn off screen too */
     int X, Y;
 } BosObj;
-static int      s_wide_saved = 0, s_wide = 0;
+static int      s_wide_saved = 64, s_wide = 64;      /* default: Wide */
 static BosObj   s_ob_now[OB_N], s_ob_draw[OB_N];
 static bool     s_ob_have_now, s_ob_have_draw;
 static int      s_cam_now, s_cam_draw, s_camy_now, s_camy_draw, s_mode_now, s_mode_draw;

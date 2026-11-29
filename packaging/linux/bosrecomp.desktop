@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Blades of Steel Recompiled
+Comment=Blades of Steel (NES) recompiled: wide view, no flicker, smooth 240 Hz motion; needs your own ROM
+Exec=bosrecomp
+Icon=bosrecomp
+Categories=Game;SportsGame;
+Terminal=false

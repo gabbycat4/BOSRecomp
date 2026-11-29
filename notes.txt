@@ -302,3 +302,10 @@ to make an exact layout if the generic button order is wrong.
   is not the one in config.ini (...c405...), so player 1 takes the first free controller; a non-pad
   device given the generic layout could come first. Engine: generic layouts only for 6+ buttons with a
   hat or 2+ axes and no keyboard/mouse/motion/touchpad/headset name, and listed AFTER known controllers.
+
+Nov 29: release prep. tools/release/make_appimage.sh packages build-play (shared engine, the tested
+configuration; a fresh build dir would pick the old BOSRecomp/nesrecomp submodule) with assets/ and
+licences; AppRun copies it to ~/.local/share/BOSRecomp/bin once per version (config.ini lives there).
+packaging/linux: AppRun, .desktop, an original icon (puck + sticks). Default view is now Wide (64).
+README rewritten for 240 / wide / period length / AppImage. Submodules for source builds: nesrecomp ->
+the fork's dd2-240hz HEAD (push it first), recomp-ui -> 1fb529b (what build-play uses, on upstream master).

@@ -1,0 +1,23 @@
+#!/bin/sh
+# Blades of Steel Recompiled - AppImage entry point.
+#
+# The game keeps config.ini, rom.cfg and its saves beside its program, and an
+# AppImage is read-only. So the program and its assets are copied once per
+# version into ~/.local/share/BOSRecomp (where the wide view's rink memory
+# already lives) and run from there; your settings in that folder are kept
+# across updates.
+HERE="$(dirname "$(readlink -f "$0")")"
+DATA="${BOSRECOMP_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/BOSRecomp}"
+VERSION="$(cat "$HERE/VERSION")"
+
+if [ "$(cat "$DATA/VERSION" 2>/dev/null)" != "$VERSION" ] || [ ! -x "$DATA/bin/bosrecomp" ]; then
+    mkdir -p "$DATA/bin" || exit 1
+    rm -rf "$DATA/bin/assets"
+    cp -R "$HERE/usr/share/bosrecomp/assets" "$DATA/bin/assets" || exit 1
+    cp -f "$HERE/usr/bin/bosrecomp" "$DATA/bin/bosrecomp.new" &&
+    mv -f "$DATA/bin/bosrecomp.new" "$DATA/bin/bosrecomp" &&
+    cp -f "$HERE/VERSION" "$DATA/VERSION" || exit 1
+fi
+
+cd "$DATA/bin" || exit 1
+exec "$DATA/bin/bosrecomp" "$@"
