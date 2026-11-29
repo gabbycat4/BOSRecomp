@@ -268,3 +268,16 @@ Nov 28 evening (user report: not 240 any more, ref doubles/shakes, narrow at sta
   arm with the puck: drawn once from OAM, correct.
 - BOS_WIDE_SHOT=N (N > 1) = a wide shot every N frames. Headless Makefile: the old session path is
   baked in (sed it to $HOME of the current shell).
+- Title screen in the wide rink at the start (user screenshot): ~/.local/share/BOSRecomp/rink.bin had the
+  whole title screen learned at rink X ~520-768 (saved 19:43 tonight; a frame showing the title while
+  $30 still said 5-8, e.g. leaving a match). Restored from rink_seed.bin (old one kept as
+  rink_title_polluted.bin). Guard in rink_learn: if >= 4000 pixels already known and a quarter of them
+  differ, the frame is not learned (logged in the flicker log). Route with a clean memory: 0 refused.
+  BOS_RINK_CHECK_LOG=1 prints known/differ every 120 frames.
+
+Nov 29: PS3 controller did not work. The engine only opened pads SDL has a layout for (SDL_IsGameController);
+unknown pads (PS3 clones, generic USB pads) were skipped silently. Engine (nesrecomp cyc_sdl.c) pad_layouts():
+reads gamecontrollerdb.txt beside the program if present, and gives any still-unknown pad with >= 4 buttons a
+generic layout (logged "[cyc input] no layout known for ..."); JOYDEVICEADDED now reopens the pads too.
+The launcher (recomp-ui, upstream submodule) still lists mapped pads only. Waiting for the user's log line
+to make an exact layout if the generic button order is wrong.
