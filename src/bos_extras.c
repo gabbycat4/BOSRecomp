@@ -1026,6 +1026,8 @@ static bool     s_ob_have_now, s_ob_have_draw;
 static int      s_cam_now, s_cam_draw, s_camy_now, s_camy_draw, s_mode_now, s_mode_draw;
 static int      s_state_now, s_state_draw;           /* $18: 5 while a match is on (0-2 the title loop, 3-4 menus) */
 static bool     s_ly_wide_on;
+static bool     s_stretch_on;                     /* this frame's picture is stretched (full widescreen) */
+static int      s_stretch_wait;
 enum { LY_STALE_OAM = 12 };                        /* this many unclaimed NES sprites: OAM out of step */
 static int      s_ly_leftover;                    /* test: OAM sprites not claimed by an object (not the clock) */
 /* BOS_FLICKER_LOG=FILE: what each frame drew, compared with the frame before:
@@ -1206,7 +1208,7 @@ static void wide_frame(void)
 static bool wide_on_rink(void)
 {
     /* $30 alone is not enough: the title screen waits in mode 5 too ($18 = 0/1). */
-    bool mode = s_state_draw == 5 && s_mode_draw >= 2 && s_mode_draw <= 14;
+    bool mode = s_state_draw == 5 && s_mode_draw >= 1 && s_mode_draw <= 14;   /* 1: the rink fading in */
     return mode && s_ob_have_draw && s_top == 0 && s_bot == NES_H && s_cam_draw <= RINK_W - NES_W && s_camy_draw < 64;
 }
 /* Mode 9 (the scoreboard between goals) sits at centre ice: its sides come
@@ -1216,7 +1218,7 @@ static bool wide_on_rink(void)
  * camera this frame drew with (s_cam_now, before wide_frame() moves it on). */
 static bool wide_cam_range(int *lo, int *hi, int *cam_abs)
 {
-    if (s_wide <= 0 || !s_ob_have_now || s_state_now != 5 || s_mode_now < 2 || s_mode_now > 14 || s_cam_now > RINK_W - NES_W)
+    if (s_wide <= 0 || !s_ob_have_now || s_state_now != 5 || s_mode_now < 1 || s_mode_now > 14 || s_cam_now > RINK_W - NES_W)
         return false;
     *lo = s_wide;
     *hi = RINK_END - NES_W - s_wide;
@@ -1226,15 +1228,15 @@ static bool wide_cam_range(int *lo, int *hi, int *cam_abs)
 /* Mode 11 (the period score panel) likewise: the players are off the ice. */
 static bool wide_objects(void) { return wide_on_rink() && s_mode_draw != 9 && s_mode_draw != 11; }
 
-static uint32_t s_rink_pal[16];                   /* the background palette in play (rink_colour) */
+/* The rink's background palette in play (palette RAM $3F00-$3F0F), the same in
+ * every match whatever the teams (measured on the route and the user's games),
+ * so the sides can follow the very first fade-in of a session. */
+static const uint8_t BOS_RINK_PAL[16] = { 0x10, 0x06, 0x01, 0x0F, 0x10, 0x01, 0x28, 0x0F,
+                                          0x10, 0x06, 0x00, 0x0F, 0x10, 0x1A, 0x17, 0x0F };
+static uint32_t s_rink_pal[16];                   /* those as colours (rink_colour) */
 static bool     s_rink_pal_ok;
 static void rink_learn(void)
 {
-    if (!s_rink_pal_ok && s_wide && wide_on_rink() &&
-        ((s_mode_draw >= 5 && s_mode_draw <= 8) || s_mode_draw == 13)) {
-        for (int j = 0; j < 16; ++j) s_rink_pal[j] = s_snap_col[j];
-        s_rink_pal_ok = true;
-    }
     if (!s_wide || !wide_on_rink() || s_mode_draw < 5 || s_mode_draw > 8) return;   /* only in play: not the intro, tunnel or score screens */
     if (!s_rink_loaded) rink_load();
     /* A frame that is not the rink (the title screen once got learned while
@@ -1288,12 +1290,15 @@ static void rink_learn(void)
 }
 
 /* The rink memory holds colours as the background palette has them in play
- * (s_rink_pal). When the game changes that palette (the fade at the end of a
+ * (BOS_RINK_PAL). When the game changes that palette (the fade at the end of a
  * match), the sides follow: a remembered colour is drawn as the current
  * colour of the palette entry it came from. */
 static uint32_t rink_colour(uint32_t c)
 {
-    if (!s_rink_pal_ok) return c;
+    if (!s_rink_pal_ok) {
+        for (int j = 0; j < 16; ++j) s_rink_pal[j] = cyc_render_color_value(BOS_RINK_PAL[j]);
+        s_rink_pal_ok = true;
+    }
     for (int j = 0; j < 16; ++j)
         if ((s_rink_pal[j] & 0xFFFFFFu) == (c & 0xFFFFFFu)) return s_snap_col[j] | 0xFF000000u;
     return c;
@@ -1780,20 +1785,23 @@ static void ly_shot(void)
     static uint32_t img[(NES_W + 2 * WIDE_MAX) * NES_H];
     for (int i = 0; i < w * h; ++i) img[i] = 0xFF000000u;
     for (int i = 0; i < n; ++i) {
-        int xi = (int)lround(L[i].x), yi = (int)lround(L[i].y);
+        int yi = (int)lround(L[i].y);
+        double kx = L[i].scale_x > 0 ? L[i].scale_x / (L[i].scale > 0 ? L[i].scale : 1) : 1;   /* stretched screens */
         int cx = 0, cy = 0, cx1 = w, cy1 = h;
         if (L[i].clip_w > 0) { cx = L[i].clip_x; cy = L[i].clip_y; cx1 = cx + L[i].clip_w; cy1 = cy + L[i].clip_h; }
+        int X0 = (int)floor(L[i].x), X1 = (int)ceil(L[i].x + L[i].width * kx);
         for (int ty = 0; ty < L[i].height; ++ty)
-            for (int tx = 0; tx < L[i].width; ++tx) {
-                int X = xi + tx, Y = yi + ty;
-                if (X < cx || X >= cx1 || Y < cy || Y >= cy1) continue;
+            for (int X = X0; X < X1; ++X) {
+                int tx = (int)floor((X + 0.5 - L[i].x) / kx), Y = yi + ty;
+                if (tx < 0 || tx >= L[i].width) continue;
+                if (X < cx || X >= cx1 || Y < cy || Y >= cy1 || X < 0 || X >= w || Y < 0 || Y >= h) continue;
                 uint32_t p = L[i].pixels[ty * L[i].stride + tx];
                 if (p >> 24) img[Y * w + X] = p;
             }
     }
     char path[64];
     snprintf(path, sizeof path, "wide_%05ld.png", s_frame);
-    fprintf(stderr, "[bos wide] shot %ld mode %d: %d OAM sprites not claimed by an object\n", s_frame, s_mode_draw, s_ly_leftover);
+    fprintf(stderr, "[bos wide] shot %ld mode %d: %d OAM sprites not claimed by an object (stretch %d wait %d wide %d ok %d)\n", s_frame, s_mode_draw, s_ly_leftover, s_stretch_on, s_stretch_wait, s_ly_wide_on, s_ly_ok);
     cyc_write_png(path, img, w, h);
 }
 
@@ -1851,6 +1859,50 @@ static void fl_frame(bool fallback)
 }
 
 static const uint32_t *present(void *ctx, int *width, int *height);
+/* ---- full widescreen: screens with no wide picture are stretched ----
+ * With a wide View, the rink screens show the real wide picture. Every other
+ * screen (title, menus, team select, fights) used to sit in the middle with
+ * black sides; now the NES picture is stretched sideways to fill the same
+ * frame (as in the Final Fantasy and Mystic Quest ports: one shape for
+ * everything). The stretch starts on a black picture (or after STRETCH_WAIT
+ * frames if the game shows none), so a screen never jumps while it is seen;
+ * the real wide picture comes back at once with the rink. */
+enum { STRETCH_WAIT = 20 };
+static bool picture_black(void)
+{
+    for (int y = s_crop.top; y < NES_H - s_crop.bottom; ++y)
+        for (int x = s_crop.left; x < NES_W - s_crop.right; ++x) {
+            uint32_t c = s_bg[y * NES_W + x];
+            if (((c >> 16) & 0xFF) > 0x20 || ((c >> 8) & 0xFF) > 0x20 || (c & 0xFF) > 0x20) return false;
+        }
+    return true;
+}
+static void stretch_frame(void)
+{
+    if (s_wide <= 0 || s_ly_wide_on) { s_stretch_on = false; s_stretch_wait = 0; return; }
+    if (s_stretch_on) return;
+    if (picture_black() || ++s_stretch_wait >= STRETCH_WAIT) s_stretch_on = true;
+}
+/* The game's 256 columns (at e_px .. ow - e_px) stretched over the whole picture. */
+static void stretch_layers(CycLayer *L, int n, int ow, double e_px)
+{
+    if (ow <= 2 * e_px) return;
+    double sx = ow / (ow - 2 * e_px);
+    for (int i = 0; i < n; ++i) {
+        float k = L[i].scale > 0 ? L[i].scale : 1.0f;
+        L[i].x = (float)((L[i].x - e_px) * sx);
+        L[i].scale_x = (float)(k * sx);
+        if (L[i].clip_w > 0) {
+            double x0 = (L[i].clip_x - e_px) * sx, x1 = (L[i].clip_x + L[i].clip_w - e_px) * sx;
+            int cx0 = (int)floor(x0), cx1 = (int)ceil(x1);
+            if (cx0 < 0) cx0 = 0;
+            if (cx1 > ow) cx1 = ow;
+            L[i].clip_x = cx0;
+            L[i].clip_w = cx1 > cx0 ? cx1 - cx0 : 1;
+        }
+    }
+}
+
 static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int *height)
 {
     if (s_prepared != s_frame) {                     /* as present(): 60 pictures a second */
@@ -1866,11 +1918,15 @@ static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int 
         s_ly_built_margin = s_margin;
         if (s_ck_on < 0) { const char *e = getenv("BOS_LAYER_CHECK"); s_ck_on = e && e[0] == '1'; }
         if (s_ck_on && s_ly_ok && !s_wide && s_phase == 0 && s_frame % 60 == 0) ly_check();
+        stretch_frame();
     }
     int n = 0;
     if (s_ly_ok) n = ly_layers(layers, max, s_scale, width, height);
     if (fresh) fl_frame(n <= 0);
-    if (n > 0) return n;
+    if (n > 0) {
+        if (s_stretch_on) stretch_layers(layers, n, *width, (double)s_wide * s_scale);
+        return n;
+    }
     /* Not built (no sprite layers, sprite limit on, too many groups): the CPU picture as one layer. */
     int w = 0, h = 0;
     const uint32_t *pic = present(ctx, &w, &h);
@@ -1880,6 +1936,7 @@ static int present_layers(void *ctx, CycLayer *layers, int max, int *width, int 
                             .slot = LY_SLOT_SPR + LY_MAXG, .version = 0, .x = (float)ex, .y = 0, .scale = 1 };
     *width = w + 2 * ex;
     *height = h;
+    if (s_stretch_on) stretch_layers(layers, 1, *width, ex);
     return 1;
 }
 
